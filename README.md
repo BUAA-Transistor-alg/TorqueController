@@ -87,6 +87,7 @@ ctest --test-dir build --output-on-failure
 ### 3.1 构造
 
 编译选项 `IS_INFANTRY_2=ON` 使用 `onMcuOnTime` 和 `onImu`，
+MCU 接收预处理将 `yaw_omega` 加上 `0.05 rad/s` 进行零点修正，原始诊断报文保留接收值。
 关节角度、关节速度和底盘 yaw 由 MCU 实时更新，头部 IMU 以 0.5Hz 带宽修正底盘姿态。
 `IS_INFANTRY_2=OFF` 使用 `onImuOnTime` 和 `onMcu` 的 IMU 主导融合。
 `getState().fused` 分别返回 `McuPrimaryOutput` 和 `ImuPrimaryOutput`，

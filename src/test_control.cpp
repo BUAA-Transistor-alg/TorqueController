@@ -139,7 +139,7 @@ public:
         auto& raw = state_.raw_mcu;
         const auto params = McuDataPreprocessor::defaultParams();
         raw.yaw_angle = yaw;
-        raw.yaw_omega = static_cast<float>(yaw_rate);
+        raw.yaw_omega = static_cast<float>(yaw_rate) - McuDataPreprocessor::RECV_YAW_OMEGA_OFFSET;
         raw.pitch_angle = static_cast<float>((pitch - params.recv_pitch_offset) / params.recv_pitch_scale);
         raw.chassis_imu_yaw = static_cast<float>(std::fmod(chassis_yaw + 2 * pi, 2 * pi));
         raw.chassis_imu_omega = static_cast<float>(chassis_rate);
@@ -421,6 +421,8 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
                            s.mcu.pitch_angle, 4) : "Pitch: waiting");
     line(s.mcu_count ? pair("Chassis rate raw/cal", s.raw_mcu.chassis_imu_omega,
                            s.mcu.chassis_imu_omega, 4) : "Chassis rate: waiting");
+    line(s.mcu_count ? pair("Joint rate raw/cal", s.raw_mcu.yaw_omega,
+                           s.mcu.yaw_omega, 4) : "Joint rate: waiting");
     const auto branch = [&](const std::string& name, const auto& fused, double world_yaw) {
         y += 8;
         line(name + (fused.valid ? " | READY" : " | WAITING"));

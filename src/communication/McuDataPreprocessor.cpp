@@ -13,6 +13,7 @@ mcu::ReceivePacket McuDataPreprocessor::processReceive(const mcu::ReceivePacket&
     // static constexpr float YAW_SCALE = 2.0f * M_PI / 8192.0f;
 
     mcu::ReceivePacket result = packet;
+    result.yaw_omega = packet.yaw_omega + RECV_YAW_OMEGA_OFFSET;
     result.pitch_angle = params_.recv_pitch_scale * packet.pitch_angle + params_.recv_pitch_offset;             // mcu_pitch_angle → imu_euler_pitch
     result.yaw_angle   = packet.yaw_angle;// * YAW_SCALE;                              // 编码器值 → 弧度
     return result;
