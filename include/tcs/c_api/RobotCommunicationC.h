@@ -98,9 +98,9 @@ typedef struct {
     TcsMcuReceivePacket_C mcu_packet;
 } TcsRobotLatestData_C;
 
-// ── 融合输出（IMU 高频 + MCU 低频）──
+// ── 编译配置选定的融合输出，保留原始头部 IMU 测量字段 ──
 typedef struct {
-    bool   valid;                // yaw_angle 绝对基准已到位
+    bool   valid;                // 所选融合分支已就绪
     double yaw_pos;              // yaw 关节解卷绕位置 (rad, 多圈)
     double yaw_rate;             // yaw 关节速度 (rad/s)
     double chassis_yaw;          // 底盘 world 系 yaw（解卷绕）

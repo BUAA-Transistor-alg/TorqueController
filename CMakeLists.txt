@@ -50,7 +50,7 @@ find_package(Ceres REQUIRED)
 # 本仓库对外暴露的唯一 include 根目录（第二级目录名不再出现在搜索路径里）
 set(TCS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-option(IS_INFANTRY_2 "启用 Infantry2 的 IMU 绕 Y 轴旋转 180 度安装补偿" OFF)
+option(IS_INFANTRY_2 "启用 Infantry2 的 IMU 安装补偿与 MCU 主导融合" OFF)
 
 # ============================================================================
 # 通信库（串口协议 + CRC + MCU 数据预处理 + yaw/底盘融合滤波器）
@@ -169,11 +169,6 @@ find_package(Eigen3 REQUIRED)
 add_executable(tcs_test_imu_mount tests/test_imu_mount.cpp)
 target_link_libraries(tcs_test_imu_mount PRIVATE tcs::communication Eigen3::Eigen)
 add_test(NAME tcs_imu_mount COMMAND tcs_test_imu_mount)
-
-add_executable(tcs_test_feedback_delay tests/test_feedback_delay.cpp)
-target_include_directories(tcs_test_feedback_delay PRIVATE ${TCS_INCLUDE_DIR})
-target_compile_features(tcs_test_feedback_delay PRIVATE cxx_std_17)
-add_test(NAME tcs_feedback_delay COMMAND tcs_test_feedback_delay)
 
 add_executable(tcs_test_mpc_velocity_penalty tests/test_mpc_velocity_penalty.cpp)
 target_link_libraries(tcs_test_mpc_velocity_penalty PRIVATE tcs::robot_comm_c)

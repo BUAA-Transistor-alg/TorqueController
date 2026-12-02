@@ -9,14 +9,14 @@ RobotController::RobotController(double dt_control, int N,
                                  double integral_gain, double mpc_loop_period,
                                  const McuDataPreprocessor::LinearParams& mcu_linear_params,
                                  bool sequence_mode, double smooth_eps,
-                                 double feedback_delay_s, double velocity_residual_scale)
+                                 double velocity_residual_scale)
     : sequence_mode_(sequence_mode),
       comm_(mcu_linear_params),
       mcu_mpc_(&comm_, dt_control, N,
                J, tau_c, b, tau_d,
                max_torque, max_torque_rate,
                Q, R, Rd, max_iter, integral_gain, mpc_loop_period, smooth_eps,
-               feedback_delay_s, velocity_residual_scale)
+               velocity_residual_scale)
 {
     mcu_mpc_.start();   // 启动后台发送线程（周期 = mpc_loop_period）
 }
@@ -59,14 +59,7 @@ RobotController::State RobotController::getState() {
     }
 
     // ── FusionFilter 输出 ──
-    auto f = comm_.getFused();
-    st.fused.valid            = f.valid;
-    st.fused.yaw_pos          = f.yaw_pos;
-    st.fused.yaw_rate         = f.yaw_rate;
-    st.fused.chassis_yaw      = f.chassis_yaw;
-    st.fused.chassis_pitch    = f.chassis_pitch;
-    st.fused.chassis_roll     = f.chassis_roll;
-    st.fused.imu_yaw_unwrapped = f.imu_yaw_unwrapped;
+    st.fused = comm_.getFused();
 
     // 严格反解数据包（独立输出）
     auto sp = comm_.getStrictPose();

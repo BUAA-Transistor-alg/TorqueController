@@ -46,8 +46,8 @@ struct Snapshot {
     imu::ReceivePacket imu{};
     mcu::ReceivePacket raw_mcu{};
     mcu::ReceivePacket mcu{};
-    YawChassisFusion::Output fused{};
-    YawChassisFusion::StrictPose strict{};
+    YawChassisFusion::ImuPrimaryOutput imu_primary{};
+    YawChassisFusion::McuPrimaryOutput mcu_primary{};
     Clock::time_point imu_time{}, mcu_time{};
     uint64_t imu_count = 0, mcu_count = 0;
 };
@@ -56,6 +56,7 @@ class Receiver {
     // 所有回调和快照共用互斥锁，避免显示跨越不同更新的数据。
     std::mutex mutex_;
     Snapshot state_;
+    // 使用 LinearParams 中统一定义的发送和接收标定参数。
     McuDataPreprocessor preprocessor_;
     YawChassisFusion fusion_;
     McuCommunication mcu_;
@@ -68,17 +69,21 @@ public:
               state_.raw_mcu = packet;
               state_.mcu = preprocessor_.processReceive(packet);
               const auto& p = state_.mcu;
+              state_.mcu_time = Clock::now();
+              fusion_.onMcuOnTime(p.yaw_angle, p.yaw_omega, p.pitch_angle,
+                                 p.chassis_imu_yaw, p.chassis_imu_omega, state_.mcu_time);
               fusion_.onMcu(p.yaw_angle, p.yaw_omega, p.pitch_angle,
                             p.chassis_imu_yaw, p.chassis_imu_omega);
-              state_.mcu_time = Clock::now();
               ++state_.mcu_count;
           }, false),
           imu_([this](const imu::ReceivePacket& packet) {
               std::lock_guard<std::mutex> lock(mutex_);
               state_.imu = packet;
-              fusion_.onImu(packet.euler_yaw, packet.euler_pitch, packet.euler_roll,
-                            packet.gx, packet.gy, packet.gz);
               state_.imu_time = Clock::now();
+              fusion_.onImu(packet.euler_yaw, packet.euler_pitch, packet.euler_roll,
+                            packet.gx, packet.gy, packet.gz, state_.imu_time);
+              fusion_.onImuOnTime(packet.euler_yaw, packet.euler_pitch, packet.euler_roll,
+                            packet.gx, packet.gy, packet.gz);
               ++state_.imu_count;
           }, false) {
         mcu_.startWorker();
@@ -93,8 +98,8 @@ public:
     Snapshot snapshot() {
         std::lock_guard<std::mutex> lock(mutex_);
         auto result = state_;
-        result.fused = fusion_.output();
-        result.strict = fusion_.strictPose();
+        result.imu_primary = fusion_.imuPrimaryOutput();
+        result.mcu_primary = fusion_.mcuPrimaryOutput();
         return result;
     }
 };
@@ -139,15 +144,19 @@ public:
         raw.chassis_imu_yaw = static_cast<float>(std::fmod(chassis_yaw + 2 * pi, 2 * pi));
         raw.chassis_imu_omega = static_cast<float>(chassis_rate);
         state_.mcu = preprocessor_.processReceive(raw);
-        fusion_.onImu(imu.euler_yaw, imu.euler_pitch, imu.euler_roll, imu.gx, imu.gy, imu.gz);
         const auto& mcu = state_.mcu;
+        fusion_.onImu(imu.euler_yaw, imu.euler_pitch, imu.euler_roll,
+                      imu.gx, imu.gy, imu.gz, now);
+        fusion_.onMcuOnTime(mcu.yaw_angle, mcu.yaw_omega, mcu.pitch_angle,
+                           mcu.chassis_imu_yaw, mcu.chassis_imu_omega, now);
+        fusion_.onImuOnTime(imu.euler_yaw, imu.euler_pitch, imu.euler_roll, imu.gx, imu.gy, imu.gz);
         fusion_.onMcu(mcu.yaw_angle, mcu.yaw_omega, mcu.pitch_angle,
                       mcu.chassis_imu_yaw, mcu.chassis_imu_omega);
         state_.imu_time = state_.mcu_time = now;
         ++state_.imu_count;
         ++state_.mcu_count;
-        state_.fused = fusion_.output();
-        state_.strict = fusion_.strictPose();
+        state_.imu_primary = fusion_.imuPrimaryOutput();
+        state_.mcu_primary = fusion_.mcuPrimaryOutput();
         return state_;
     }
 };
@@ -298,19 +307,14 @@ std::string pair(const std::string& label, double a, double b, int precision = 2
     return out.str();
 }
 
-void draw(const Snapshot& s, const Font& font, int width, int height,
-          double azimuth, double elevation, double distance, bool strict, bool demo) {
-    const double imu_age = age(s.imu_time, s.imu_count), mcu_age = age(s.mcu_time, s.mcu_count);
-    const bool ready = s.imu_count && s.mcu_count && s.fused.valid;
-    const bool fresh = ready && imu_age < 0.5 && mcu_age < 0.5;
-    const int scene_width = width - 560;
-    glViewport(0, 0, scene_width, height);
-    glClearColor(0.045f, 0.06f, 0.085f, 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+template <typename Output>
+void drawPose(const Snapshot& s, const Output& fused, int left, int width, int height,
+              double azimuth, double elevation, double distance, bool strict) {
+    glViewport(left, 0, width, height);
     glEnable(GL_DEPTH_TEST);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    const double aspect = static_cast<double>(scene_width) / height;
+    const double aspect = static_cast<double>(width) / height;
     glFrustum(-0.045 * aspect, 0.045 * aspect, -0.045, 0.045, 0.1, 30);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
@@ -326,13 +330,19 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
     }
     glEnd();
     axes(0.55);
-    if (ready) {
+    if (s.imu_count && s.mcu_count && fused.valid) {
         glPushMatrix();
-        if (strict) rotation(s.strict.chassis_yaw, s.strict.chassis_pitch, s.strict.chassis_roll);
-        else rotation(s.fused.chassis_yaw, s.fused.chassis_pitch, s.fused.chassis_roll);
+        if (strict) {
+            // 用当前分支的关节角反解底盘，使运动链重建出 IMU 实测姿态。
+            rotation(s.imu.euler_yaw, s.imu.euler_pitch, s.imu.euler_roll);
+            glRotated(-s.mcu.pitch_angle * degrees, 1, 0, 0);
+            glRotated(-fused.yaw_pos * degrees, 0, 0, 1);
+        } else {
+            rotation(fused.chassis_yaw, fused.chassis_pitch, fused.chassis_roll);
+        }
         chassis();
         glTranslated(0, 0, yaw_pivot_height);
-        glRotated(s.fused.yaw_pos * degrees, 0, 0, 1);
+        glRotated(fused.yaw_pos * degrees, 0, 0, 1);
         glTranslated(0, 0, pitch_pivot_height);
         // 保存云台中心位置，在相同位置叠加 IMU 实测朝向。
         GLdouble transform[16];
@@ -355,6 +365,20 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
         head(true);
         glPopMatrix();
     }
+}
+
+void draw(const Snapshot& s, const Font& font, int width, int height,
+          double azimuth, double elevation, double distance, bool strict, bool demo) {
+    const double imu_age = age(s.imu_time, s.imu_count), mcu_age = age(s.mcu_time, s.mcu_count);
+    const bool ready = s.imu_count && s.mcu_count && s.imu_primary.valid && s.mcu_primary.valid;
+    const bool fresh = ready && imu_age < 0.5 && mcu_age < 0.5;
+    const int scenes_width = width - 600;
+    const int split = scenes_width / 2;
+    glClearColor(0.045f, 0.06f, 0.085f, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    drawPose(s, s.imu_primary, 0, split, height, azimuth, elevation, distance, strict);
+    drawPose(s, s.mcu_primary, split, scenes_width - split, height,
+             azimuth, elevation, distance, strict);
     glViewport(0, 0, width, height);
     glDisable(GL_DEPTH_TEST);
     glMatrixMode(GL_PROJECTION);
@@ -364,7 +388,10 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
     glLoadIdentity();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    const float panel = static_cast<float>(width - 545);
+    glColor3f(0.85f, 0.9f, 0.95f);
+    font.text(20, 30, "IMU PRIMARY");
+    font.text(split + 20, 30, "MCU PRIMARY");
+    const float panel = static_cast<float>(scenes_width + 15);
     glColor4f(0.025f, 0.035f, 0.055f, 0.94f);
     glBegin(GL_QUADS);
     glVertex2f(panel - 12, 0); glVertex2f(width, 0);
@@ -385,22 +412,26 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
     line("                   yaw    pitch     roll");
     line(s.imu_count ? triple("IMU   ", s.imu.euler_yaw * degrees, s.imu.euler_pitch * degrees,
                              s.imu.euler_roll * degrees) : "IMU: waiting");
-    line(s.mcu_count ? triple("MCU raw", s.raw_mcu.yaw_angle * degrees, s.raw_mcu.pitch_angle * degrees,
+    line(s.mcu_count ? triple("MCU raw", s.raw_mcu.yaw_angle * degrees, s.raw_mcu.pitch_angle,
                              s.raw_mcu.chassis_imu_yaw * degrees) : "MCU: waiting");
     line("MCU columns: joint yaw/pitch, chassis yaw");
     line(s.mcu_count ? triple("MCU cal", s.mcu.yaw_angle * degrees, s.mcu.pitch_angle * degrees,
-                             s.mcu.chassis_imu_yaw * degrees) : "MCU calibrated: waiting");
+                             s.mcu.chassis_imu_yaw * degrees) : "MCU converted: waiting");
+    line(s.mcu_count ? pair("Pitch raw / cal(rad)", s.raw_mcu.pitch_angle,
+                           s.mcu.pitch_angle, 4) : "Pitch: waiting");
     line(s.mcu_count ? pair("Chassis rate raw/cal", s.raw_mcu.chassis_imu_omega,
                            s.mcu.chassis_imu_omega, 4) : "Chassis rate: waiting");
-    if (ready) {
-        line(triple("Fused  ", s.fused.chassis_yaw * degrees, s.fused.chassis_pitch * degrees,
-                    s.fused.chassis_roll * degrees));
-        line(triple("Strict ", s.strict.chassis_yaw * degrees, s.strict.chassis_pitch * degrees,
-                    s.strict.chassis_roll * degrees));
-        line(pair("Joint: yaw / rate", s.fused.yaw_pos * degrees, s.fused.yaw_rate));
-    } else {
-        line("Fused / strict: waiting");
-    }
+    const auto branch = [&](const std::string& name, const auto& fused, double world_yaw) {
+        y += 8;
+        line(name + (fused.valid ? " | READY" : " | WAITING"));
+        if (!fused.valid) return;
+        line(triple("Chassis", fused.chassis_yaw * degrees, fused.chassis_pitch * degrees,
+                    fused.chassis_roll * degrees));
+        line(pair("Joint yaw(deg)/rate", fused.yaw_pos * degrees, fused.yaw_rate, 4));
+        line(pair("World yaw(deg/rad)", world_yaw * degrees, world_yaw, 4));
+    };
+    branch("IMU PRIMARY", s.imu_primary, s.imu_primary.imu_yaw_unwrapped);
+    branch("MCU PRIMARY", s.mcu_primary, s.mcu_primary.world_yaw);
     y += 15;
     line(strict ? "View: STRICT reconstruction" : "View: FUSED reconstruction");
     line("Cyan: chassis | Orange: gimbal (+Y front)");
@@ -442,7 +473,9 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cout << "Usage: test_control [--demo] [--font PATH] [--frames N] [--screenshot PATH.bmp]\n"
-                         "Receive-only IMU/MCU fusion viewer. Drag: orbit; wheel: zoom;\n"
+                         "Receive-only viewer: IMU-primary and MCU-primary fusion side by side.\n"
+                         "Pitch calibration: McuDataPreprocessor::LinearParams; internal angles: radians.\n"
+                         "Drag: orbit; wheel: zoom;\n"
                          "F: fused; S: strict; R: reset camera; Esc: exit.\n"
                          "Geometry uses schematic metres; translation stays at the origin.\n";
             return 0;
@@ -467,11 +500,11 @@ int main(int argc, char** argv) {
     require(SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1) == 0, SDL_GetError());
     require(SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24) == 0, SDL_GetError());
     SDL_Window* window = SDL_CreateWindow("test_control - IMU / MCU pose debug",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 800,
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1800, 950,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     require(window != nullptr, SDL_GetError());
     if (demo) SDL_SetWindowTitle(window, "test_control - DEMO - simulated IMU / MCU");
-    SDL_SetWindowMinimumSize(window, 1100, 760);
+    SDL_SetWindowMinimumSize(window, 1500, 900);
     SDL_GLContext context = SDL_GL_CreateContext(window);
     require(context != nullptr, SDL_GetError());
     {

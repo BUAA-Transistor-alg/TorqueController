@@ -174,10 +174,20 @@ public:
         imu_serial_.stopWorker();
     }
 
-    // 融合输出：高频 yaw 关节解卷绕位置/速度 + 底盘 world 系姿态
-    // （IMU 高频积分 + MCU yaw 绝对位置校正，线程安全）
-    YawChassisFusion::Output getFused() const {
-        return fusion_.output();
+    // 编译配置选择控制反馈，两个分支保留各自的输出类型。
+#if IS_INFANTRY_2
+    YawChassisFusion::McuPrimaryOutput getFused() const {
+        return fusion_.mcuPrimaryOutput();
+    }
+#else
+    YawChassisFusion::ImuPrimaryOutput getFused() const {
+        return fusion_.imuPrimaryOutput();
+    }
+#endif
+
+    // 原始头部 IMU 的连续测量值，用于已有诊断接口。
+    double imuYawUnwrapped() const {
+        return fusion_.imuYawUnwrapped();
     }
 
     // 重新锚定 imu_yaw_unwrapped 到与 yaw_pos 夹角最近的圈内（线程安全）
@@ -220,8 +230,13 @@ private:
             has_imu_data_      = true;
             if (imu_recording_enabled_) appendImuSampleLocked(*latest_imu_sample_);
         }
+#if IS_INFANTRY_2
         fusion_.onImu(processed.euler_yaw, processed.euler_pitch, processed.euler_roll,
-                      processed.gx, processed.gy, processed.gz);
+                      processed.gx, processed.gy, processed.gz, received_at);
+#else
+        fusion_.onImuOnTime(processed.euler_yaw, processed.euler_pitch, processed.euler_roll,
+                            processed.gx, processed.gy, processed.gz);
+#endif
     }
 
     void onMcuReceive(const mcu::ReceivePacket& packet) {
@@ -237,8 +252,13 @@ private:
             if (mcu_recording_enabled_) appendMcuSampleLocked(*latest_mcu_sample_);
         }
         // 喂融合滤波器的数据同样为预处理后的（与 latest_mcu_packet_ 语义一致）
+#if IS_INFANTRY_2
+        fusion_.onMcuOnTime(processed.yaw_angle, processed.yaw_omega, processed.pitch_angle,
+                            processed.chassis_imu_yaw, processed.chassis_imu_omega, received_at);
+#else
         fusion_.onMcu(processed.yaw_angle, processed.yaw_omega, processed.pitch_angle,
                       processed.chassis_imu_yaw, processed.chassis_imu_omega);
+#endif
     }
 
     // ── 成员变量 ──

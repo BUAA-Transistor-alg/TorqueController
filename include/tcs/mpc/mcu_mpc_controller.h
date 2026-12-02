@@ -76,7 +76,7 @@ struct ControlRecordBatch {
 // - set(auto_aim_enable, yaw_torque_only_mode, target_yaw, pitch_target_angle,
 //      fire): 一次性设置全部发送参数与 mpc 目标。除 target_yaw 传给
 //      YawMpcController 外，其余参数由本类自己维护（后台线程读取使用）。
-//      target_yaw 在设置时自动转换到与 imu_yaw_unwrapped 角度差最小的等效角
+//      target_yaw 在设置时转换到与所选融合分支世界方向接近的等效角
 //      （|差| ≤ π，且与 target_yaw 同向：target_adj ≡ target_yaw (mod 2π)）。
 // - 后台线程以构造传入的 loop_period（秒，默认 0.01 = 100Hz）为周期运行：
 //   从本类取最新 target_yaw 调用 YawMpcController::step，
@@ -111,7 +111,6 @@ public:
                      double integral_gain = 0.01,
                      double loop_period = 0.01,
                      double smooth_eps = 1e-6,
-                     double feedback_delay_s = 0.0,
                      double velocity_residual_scale = 0.0);
     ~McuMpcController();
 
@@ -119,7 +118,7 @@ public:
     void stop();    // 停止并 join
 
     /// 线程安全地设置发送参数、MPC 单目标及积分补偿开关。
-    /// target_yaw 转换到与 imu_yaw_unwrapped 角度差最小的等效角。
+    /// target_yaw 转换到与所选融合分支世界方向接近的等效角。
     /// frame_id、plan_id 必须同时提供或同时省略，与参考在同一临界区保存。
     void set(bool auto_aim_enable, bool yaw_torque_only_mode, double target_yaw,
              double pitch_target_angle, bool fire, bool integral_enable = false,

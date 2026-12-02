@@ -9,9 +9,8 @@ YawMpcController::YawMpcController(RobotCommunication* comm, double dt_control, 
                                    double max_torque, double max_torque_rate,
                                    double Q, double R, double Rd, int max_iter,
                                    double integral_gain, double smooth_eps,
-                                   double feedback_delay_s, double velocity_residual_scale)
+                                   double velocity_residual_scale)
     : comm_(comm), dt_(dt_control), N_(N), integral_gain_(integral_gain),
-      feedback_delay_(feedback_delay_s),
       // 与实车脚本一致：MPC 的 dt_sim = dt_control（每个控制周期一个仿真子步）
       mpc_(dt_control, dt_control, J, tau_c, b, tau_d,
            max_torque, max_torque_rate, N, Q, R, Rd, max_iter, smooth_eps,
@@ -47,29 +46,33 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
     auto fused = comm_->getFused();
     if (!fused.valid) return r;   // 融合未就绪
 
-    // 底盘角速度（MCU 原始数据；参考序列外推用）
+    // MCU 主导分支使用同一报文发布的底盘角速度。
+#if IS_INFANTRY_2
+    const double chassis_imu_omega = fused.chassis_imu_omega;
+#else
     double chassis_imu_omega = 0.0;
     {
         auto data = comm_->getLatestData();
         if (data.mcu_valid) chassis_imu_omega = data.mcu_packet.chassis_imu_omega;
     }
+#endif
 
-    // 将关节和世界系方向外推到同一估计时刻，供初始状态和参考转换共同使用。
-    const auto estimated = feedback_delay_.predict(
-        fused.yaw_pos, fused.yaw_rate, fused.imu_yaw_unwrapped, chassis_imu_omega);
-    const double theta = estimated.theta;
-    const double omega = estimated.omega;
-    const double theta_imu = estimated.imu_yaw;
+    const double theta = fused.yaw_pos;
+    const double omega = fused.yaw_rate;
+#if IS_INFANTRY_2
+    const double chassis_yaw = fused.chassis_yaw;
+#else
+    const double chassis_yaw = fused.imu_yaw_unwrapped - theta;
+#endif
 
     r.delayed_target = target_buf_.front();
 
-    // ---- 2. 参考序列（与实车 Python 逻辑一致）----
-    // ref[i] = 延迟目标[i] − ((theta_imu − theta) + (i+1)·dt·chassis_imu_omega)
+    // ---- 2. 世界目标转换为关节参考序列 ----
     std::vector<double> ref;
     ref.reserve(N_);
     for (size_t i = 0; i < target_buf_.size(); ++i) {
         ref.push_back(target_buf_[i] -
-                      ((theta_imu - theta) + (i + 1) * dt_ * chassis_imu_omega));
+                      (chassis_yaw + (i + 1) * dt_ * chassis_imu_omega));
     }
     while (ref.size() < static_cast<size_t>(N_)) ref.push_back(ref.back());
 

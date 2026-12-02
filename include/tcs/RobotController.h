@@ -52,16 +52,12 @@ public:
         std::optional<ImuReceiveSample> diagnostic_sample;
     };
 
-    // FusionFilter 输出（YawChassisFusion::Output）
-    struct FusedData {
-        bool   valid = false;
-        double yaw_pos = 0.0;           // yaw 关节解卷绕位置（多圈）
-        double yaw_rate = 0.0;          // yaw 关节速度（高频）
-        double chassis_yaw = 0.0;       // 底盘 world 系 yaw（解卷绕）
-        double chassis_pitch = 0.0;
-        double chassis_roll = 0.0;
-        double imu_yaw_unwrapped = 0.0;
-    };
+    // 控制状态沿用所选分支的独立类型。
+#if IS_INFANTRY_2
+    using FusedData = YawChassisFusion::McuPrimaryOutput;
+#else
+    using FusedData = YawChassisFusion::ImuPrimaryOutput;
+#endif
 
     // 严格反解数据包（独立输出，非 FusedData 子包）：
     // 所有角度 wrap 到 (-π, π]；始终有效，缺失数据以 0 参与；
@@ -109,7 +105,6 @@ public:
     // mcu_linear_params：MCU 数据线性映射标定参数（默认构造为当前标定值）；
     // sequence_mode=true 选择序列模式；
     // smooth_eps：位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，默认 1e-6）
-    // feedback_delay_s：融合反馈整体滞后的估计秒数，默认 0 关闭恒速外推
     // velocity_residual_scale：角速度残差系数，默认 0 关闭，代价权重为该系数的平方
     RobotController(double dt_control, int N,
                     double J, double tau_c, double b, double tau_d,
@@ -120,7 +115,6 @@ public:
                     const McuDataPreprocessor::LinearParams& mcu_linear_params,
                     bool sequence_mode = false,
                     double smooth_eps = 1e-6,
-                    double feedback_delay_s = 0.0,
                     double velocity_residual_scale = 0.0);
     ~RobotController();
 

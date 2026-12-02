@@ -3,6 +3,7 @@
 #include <cmath>
 #include <chrono>
 #include <algorithm>
+#include <stdexcept>
 
 namespace tcs {
 
@@ -103,36 +104,27 @@ double YawChassisFusion::unwrapTo(double angle, double prev, double& corr) {
 
 void YawChassisFusion::reset() {
     std::lock_guard<std::mutex> lock(mtx_);
-    out_ = Output{};
-    yaw_pos_ = 0.0;
-    yaw_rate_ = 0.0;
-    yaw_rate_proj_ = 0.0;
-    diff_lp_ = 0.0;
-    yaw_omega_last_ = 0.0;
-    pitch_joint_ = 0.0;
-    chassis_pitch_ = 0.0;
-    chassis_roll_ = 0.0;
-    bias_ = 0.0;
-    bias_init_ = false;
-    imu_yaw_unwrapped_ = 0.0;
-    imu_yaw_corr_ = 0.0;
-    chassis_yaw_unwrapped_ = 0.0;
-    chassis_yaw_corr_ = 0.0;
-    chassis_imu_yaw_unw_ = 0.0;
-    chassis_imu_yaw_corr_ = 0.0;
-    yaw_angle_last_ = 0.0;
-    have_yaw_angle_ = false;
-    pos_init_from_mcu_ = false;
-    chassis_imu_omega_ = 0.0;
-    last_imu_t_ = -1.0;
-    last_euler_yaw_ = 0.0;
-    last_euler_pitch_ = 0.0;
-    last_euler_roll_ = 0.0;
+    imu_primary_ = ImuPrimaryState{};
+    mcu_primary_ = McuPrimaryState{};
 }
 
-YawChassisFusion::Output YawChassisFusion::output() const {
+YawChassisFusion::ImuPrimaryOutput YawChassisFusion::imuPrimaryOutput() const {
     std::lock_guard<std::mutex> lock(mtx_);
-    return out_;
+    return imu_primary_.out_;
+}
+
+YawChassisFusion::McuPrimaryOutput YawChassisFusion::mcuPrimaryOutput() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return mcu_primary_.out_;
+}
+
+double YawChassisFusion::imuYawUnwrapped() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+#if IS_INFANTRY_2
+    return mcu_primary_.imu_yaw_unwrapped_;
+#else
+    return imu_primary_.imu_yaw_unwrapped_;
+#endif
 }
 
 // 严格反解数据包：读取时即时计算。所有角度 wrap 到 (-π, π]；
@@ -140,16 +132,21 @@ YawChassisFusion::Output YawChassisFusion::output() const {
 // imu 欧拉角恒为 imu 传来的数据（last_euler_* 由 onImu 缓存）。
 YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
     std::lock_guard<std::mutex> lock(mtx_);
+#if IS_INFANTRY_2
+    const auto& state = mcu_primary_;
+#else
+    const auto& state = imu_primary_;
+#endif
     StrictPose sp;
 
     // ── 反解输入（wrap 到 (-π, π]）──
-    double yi = std::remainder(last_euler_yaw_, 2.0 * M_PI);
-    double pi = std::remainder(last_euler_pitch_, 2.0 * M_PI);
-    double ri = std::remainder(last_euler_roll_, 2.0 * M_PI);
+    double yi = std::remainder(state.last_euler_yaw_, 2.0 * M_PI);
+    double pi = std::remainder(state.last_euler_pitch_, 2.0 * M_PI);
+    double ri = std::remainder(state.last_euler_roll_, 2.0 * M_PI);
     // yaw_pos 仅在 MCU yaw_angle 基准到位后有效（有绝对多圈基准）；
     // MCU 数据缺失时视为缺失，用 0 参与计算（此时底盘欧拉角 = imu 欧拉角）
-    double yp = have_yaw_angle_ ? std::remainder(yaw_pos_, 2.0 * M_PI) : 0.0;
-    double pa = std::remainder(pitch_joint_, 2.0 * M_PI);
+    double yp = state.have_yaw_angle_ ? std::remainder(state.yaw_pos_, 2.0 * M_PI) : 0.0;
+    double pa = std::remainder(state.pitch_joint_, 2.0 * M_PI);
     sp.imu_euler_yaw = yi;
     sp.imu_euler_pitch = pi;
     sp.imu_euler_roll = ri;
@@ -169,66 +166,74 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
 }
 
 // 重新锚定 imu_yaw_unwrapped 到与 yaw_pos 夹角最近的圈内（|差| ≤ π）。
-// 同时把 bias_ 调整相同的整圈量，保持 chassis_yaw 输出连续。
+// IMU 主导分支同时调整 bias_，保持 chassis_yaw 输出连续。
 void YawChassisFusion::reanchorImuYaw() {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!have_yaw_angle_) return;   // 尚无 yaw_pos 绝对基准
+#if IS_INFANTRY_2
+    auto& state = mcu_primary_;
+#else
+    auto& state = imu_primary_;
+#endif
+    if (!state.have_yaw_angle_) return;   // 尚无 yaw_pos 绝对基准
 
-    double new_val = yaw_pos_ + std::remainder(imu_yaw_unwrapped_ - yaw_pos_, 2.0 * M_PI);
-    double delta = new_val - imu_yaw_unwrapped_;   // 整圈数（2π 的整数倍）
+    double new_val = state.yaw_pos_ + std::remainder(state.imu_yaw_unwrapped_ - state.yaw_pos_, 2.0 * M_PI);
+    double delta = new_val - state.imu_yaw_unwrapped_;   // 整圈数（2π 的整数倍）
     if (delta == 0.0) return;
 
-    imu_yaw_unwrapped_ = new_val;
-    imu_yaw_corr_ = imu_yaw_unwrapped_ - last_euler_yaw_;   // 保持后续解卷绕一致
-    bias_ += delta;   // chassis_yaw = imu_yaw_unw − yaw_pos − bias 保持不变
+    state.imu_yaw_unwrapped_ = new_val;
+    state.imu_yaw_corr_ = state.imu_yaw_unwrapped_ - state.last_euler_yaw_;
+#if !IS_INFANTRY_2
+    state.bias_ += delta;   // 保持 IMU 主导分支的底盘 yaw 输出连续
+#endif
 }
 
 // ============================================================================
 // 高频路径（每个 IMU 包，~1kHz，本地时钟积分）
 // ============================================================================
-void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_roll,
-                             double gx, double gy, double gz) {
+void YawChassisFusion::onImuOnTime(double euler_yaw, double euler_pitch, double euler_roll,
+                                   double gx, double gy, double gz) {
     (void)gx;  // yaw 轴投影不依赖 gx（pitch 绕 x，yaw 轴在 IMU 系 = (0, sin p, cos p)）
 
     std::lock_guard<std::mutex> lock(mtx_);
 
     // 缓存最近 IMU 欧拉角（onMcu 反解用，时间错位 <1 帧）
-    last_euler_yaw_ = euler_yaw;
-    last_euler_pitch_ = euler_pitch;
-    last_euler_roll_ = euler_roll;
+    auto& state = imu_primary_;
+    state.last_euler_yaw_ = euler_yaw;
+    state.last_euler_pitch_ = euler_pitch;
+    state.last_euler_roll_ = euler_roll;
 
     double now = nowSeconds();
-    if (last_imu_t_ < 0.0) {
-        last_imu_t_ = now;   // 首帧：建立时间基准
+    if (state.last_imu_t_ < 0.0) {
+        state.last_imu_t_ = now;   // 首帧：建立时间基准
         return;
     }
-    double dt = now - last_imu_t_;
-    last_imu_t_ = now;
+    double dt = now - state.last_imu_t_;
+    state.last_imu_t_ = now;
     if (dt <= 0.0 || dt > 0.1) {
         return;   // 异常间隔（丢包/暂停）
     }
 
     // ---- 1. IMU euler yaw 解卷绕（多圈连续）----
-    imu_yaw_unwrapped_ = unwrapTo(euler_yaw, imu_yaw_unwrapped_, imu_yaw_corr_);
+    state.imu_yaw_unwrapped_ = unwrapTo(euler_yaw, state.imu_yaw_unwrapped_, state.imu_yaw_corr_);
 
     // ---- 2. yaw 关节速度（互补滤波，无差分；显式利用底盘 IMU 角速度）----
     // yaw 关节轴在 IMU 本体系 = (0, sin p, cos p)（pitch 绕 x）；
     // 投影 = yaw_rate + chassis_imu_omega + gyro 偏置（水平假设下物理和）。
     // 显式减去底盘 IMU 角速度（低频），低通差分项仅吸收 gyro 偏置。
-    double sp = std::sin(pitch_joint_), cp = std::cos(pitch_joint_);
-    yaw_rate_proj_ = gy * sp + gz * cp;
-    double inst_diff = yaw_rate_proj_ - yaw_omega_last_ - chassis_imu_omega_;
-    diff_lp_ += diff_lp_alpha_eff_ * (inst_diff - diff_lp_);
-    yaw_rate_ = yaw_rate_proj_ - chassis_imu_omega_ - diff_lp_;
+    double sp = std::sin(state.pitch_joint_), cp = std::cos(state.pitch_joint_);
+    state.yaw_rate_proj_ = gy * sp + gz * cp;
+    double inst_diff = state.yaw_rate_proj_ - state.yaw_omega_last_ - state.chassis_imu_omega_;
+    state.diff_lp_ += diff_lp_alpha_eff_ * (inst_diff - state.diff_lp_);
+    state.yaw_rate_ = state.yaw_rate_proj_ - state.chassis_imu_omega_ - state.diff_lp_;
 
     // ---- 3. 位置积分（多圈）+ 慢速位置校正 ----
-    yaw_pos_ += yaw_rate_ * dt;
-    if (have_yaw_angle_) {
-        if (!pos_init_from_mcu_) {
-            yaw_pos_ = yaw_angle_last_;   // 首次拿绝对基准直接对齐
-            pos_init_from_mcu_ = true;
+    state.yaw_pos_ += state.yaw_rate_ * dt;
+    if (state.have_yaw_angle_) {
+        if (!state.pos_init_from_mcu_) {
+            state.yaw_pos_ = state.yaw_angle_last_;
+            state.pos_init_from_mcu_ = true;
         } else {
-            yaw_pos_ += pos_corr_kp_eff_ * (yaw_angle_last_ - yaw_pos_) * dt;
+            state.yaw_pos_ += pos_corr_kp_eff_ * (state.yaw_angle_last_ - state.yaw_pos_) * dt;
         }
     }
 
@@ -236,16 +241,16 @@ void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_
     // yaw：开环外推 imu_yaw_unw − yaw_pos − bias（bias 持续修正，
     //       无差分环节，yaw_pos 误差由位置校正限制，不会正反馈发散）
     // pitch/roll：MCU 更新时反解刷新（底盘俯仰/横滚变化慢）
-    double chassis_yaw_hi = (bias_init_ && have_yaw_angle_)
-                                ? (imu_yaw_unwrapped_ - yaw_pos_ - bias_) : 0.0;
+    double chassis_yaw_hi = (state.bias_init_ && state.have_yaw_angle_)
+        ? (state.imu_yaw_unwrapped_ - state.yaw_pos_ - state.bias_) : 0.0;
 
-    out_.valid = have_yaw_angle_;
-    out_.yaw_pos = yaw_pos_;
-    out_.yaw_rate = yaw_rate_;
-    out_.chassis_yaw = chassis_yaw_hi;
-    out_.chassis_pitch = chassis_pitch_;
-    out_.chassis_roll = chassis_roll_;
-    out_.imu_yaw_unwrapped = imu_yaw_unwrapped_;
+    state.out_.valid = state.have_yaw_angle_;
+    state.out_.yaw_pos = state.yaw_pos_;
+    state.out_.yaw_rate = state.yaw_rate_;
+    state.out_.chassis_yaw = chassis_yaw_hi;
+    state.out_.chassis_pitch = state.chassis_pitch_;
+    state.out_.chassis_roll = state.chassis_roll_;
+    state.out_.imu_yaw_unwrapped = state.imu_yaw_unwrapped_;
 }
 
 // ============================================================================
@@ -254,12 +259,13 @@ void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_
 void YawChassisFusion::onMcu(double yaw_angle, double yaw_omega, double pitch_angle,
                              double chassis_imu_yaw, double chassis_imu_omega) {
     std::lock_guard<std::mutex> lock(mtx_);
+    auto& state = imu_primary_;
 
-    pitch_joint_ = pitch_angle;   // pitch 近似实时
-    chassis_imu_omega_ = chassis_imu_omega;   // 底盘 yaw 角速度（低频，随包更新）
+    state.pitch_joint_ = pitch_angle;
+    state.chassis_imu_omega_ = chassis_imu_omega;
 
     // yaw 字段更新检测（重复包值完全相同）
-    if (have_yaw_angle_ && std::fabs(yaw_angle - yaw_angle_last_) <= 1e-9) {
+    if (state.have_yaw_angle_ && std::fabs(yaw_angle - state.yaw_angle_last_) <= 1e-9) {
         return;   // 非新数据
     }
 
@@ -267,48 +273,149 @@ void YawChassisFusion::onMcu(double yaw_angle, double yaw_omega, double pitch_an
     //   - imu_yaw_unwrapped 初始化到"与 yaw_angle 同一圈、角度为最近 IMU 的 yaw"
     //     （此后解卷绕基准与 MCU 多圈基准一致，而非从 0 开始累积）
     //   - yaw_pos 直接对齐到 yaw_angle（避免首次 bias 标定受未对齐积分值污染）
-    if (!have_yaw_angle_) {
-        double diff = std::remainder(last_euler_yaw_ - yaw_angle, 2.0 * M_PI);
-        imu_yaw_unwrapped_ = yaw_angle + diff;
-        imu_yaw_corr_ = imu_yaw_unwrapped_ - last_euler_yaw_;
-        yaw_pos_ = yaw_angle;
-        pos_init_from_mcu_ = true;
+    if (!state.have_yaw_angle_) {
+        double diff = std::remainder(state.last_euler_yaw_ - yaw_angle, 2.0 * M_PI);
+        state.imu_yaw_unwrapped_ = yaw_angle + diff;
+        state.imu_yaw_corr_ = state.imu_yaw_unwrapped_ - state.last_euler_yaw_;
+        state.yaw_pos_ = yaw_angle;
+        state.pos_init_from_mcu_ = true;
     }
 
-    yaw_angle_last_ = yaw_angle;
-    yaw_omega_last_ = yaw_omega;   // 关节速度基准（MCU 直接测量，非差分）
-    have_yaw_angle_ = true;
+    state.yaw_angle_last_ = yaw_angle;
+    state.yaw_omega_last_ = yaw_omega;
+    state.have_yaw_angle_ = true;
 
     // ---- 反解底盘姿态（用 MCU yaw_angle 绝对基准，避免依赖 yaw_pos 造成反馈）----
     // R_chassis = R_head(最近 IMU 欧拉角) · (Rz(yaw_angle)·Rx(pitch))ᵀ
-    Mat3 R_head = eulerZXY(last_euler_yaw_, last_euler_pitch_, last_euler_roll_);
+    Mat3 R_head = eulerZXY(state.last_euler_yaw_, state.last_euler_pitch_, state.last_euler_roll_);
     Mat3 R_chain = mul(rotZ(yaw_angle), rotX(pitch_angle));
     Mat3 R_chassis = mul(R_head, trans(R_chain));
 
     double yaw_c, pitch_c, roll_c;
     matToEulerZXY(R_chassis, yaw_c, pitch_c, roll_c);
-    double chassis_yaw_unw = unwrapTo(yaw_c, chassis_yaw_unwrapped_, chassis_yaw_corr_);
-    chassis_yaw_unwrapped_ = chassis_yaw_unw;
-    chassis_pitch_ = pitch_c;
-    chassis_roll_ = roll_c;
+    double chassis_yaw_unw = unwrapTo(yaw_c, state.chassis_yaw_unwrapped_, state.chassis_yaw_corr_);
+    state.chassis_yaw_unwrapped_ = chassis_yaw_unw;
+    state.chassis_pitch_ = pitch_c;
+    state.chassis_roll_ = roll_c;
 
     // ---- 底盘 IMU yaw 解卷绕（bias 修正的直接观测）----
     // chassis_imu_yaw 为 0~2π 卷绕值，连续化后代表底盘 yaw
-    chassis_imu_yaw_unw_ = unwrapTo(chassis_imu_yaw, chassis_imu_yaw_unw_, chassis_imu_yaw_corr_);
+    state.chassis_imu_yaw_unw_ = unwrapTo(chassis_imu_yaw, state.chassis_imu_yaw_unw_, state.chassis_imu_yaw_corr_);
 
     // ---- bias 持续修正 ----
     // bias_target = imu_yaw_unw − yaw_pos − chassis_imu_yaw_unw
     // （底盘 IMU 直接测量底盘 yaw，水平假设下无漂移；向它慢速收敛以
     //   补偿 yaw_pos 的缓慢漂移；静止时快速、运动时缓慢）
     // （仅当 yaw_pos 已有基准时修正才有意义；首次直接全量标定）
-    if (have_yaw_angle_) {
-        double bias_target = imu_yaw_unwrapped_ - yaw_pos_ - chassis_imu_yaw_unw_;
-        bool still = (std::fabs(yaw_rate_proj_) < STILL_RATE) &&
-                     (std::fabs(yaw_rate_) < STILL_RATE);
-        double kb = !bias_init_ ? 1.0 : (still ? bias_kp_still_eff_ : bias_kp_moving_eff_);
-        bias_ += kb * (bias_target - bias_);
-        bias_init_ = true;
+    if (state.have_yaw_angle_) {
+        double bias_target = state.imu_yaw_unwrapped_ - state.yaw_pos_ - state.chassis_imu_yaw_unw_;
+        bool still = (std::fabs(state.yaw_rate_proj_) < STILL_RATE) &&
+                     (std::fabs(state.yaw_rate_) < STILL_RATE);
+        double kb = !state.bias_init_ ? 1.0 : (still ? bias_kp_still_eff_ : bias_kp_moving_eff_);
+        state.bias_ += kb * (bias_target - state.bias_);
+        state.bias_init_ = true;
     }
+}
+
+// ============================================================================
+// 低频路径（每个 IMU 包，~0.5Hz，本地时钟积分）
+// ============================================================================
+void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_roll,
+                             double gx, double gy, double gz,
+                             std::chrono::steady_clock::time_point sampled_at) {
+    (void)gx;
+    (void)gy;
+    (void)gz;
+    std::lock_guard<std::mutex> lock(mtx_);
+    auto& state = mcu_primary_;
+    const double now = std::chrono::duration<double>(sampled_at.time_since_epoch()).count();
+    const bool have_imu = state.last_imu_t_ >= 0.0;
+    if (have_imu && now <= state.last_imu_t_)
+        throw std::invalid_argument("IMU 修正采样时间必须严格递增");
+
+    const double dt = have_imu ? now - state.last_imu_t_ : 0.0;
+    state.last_euler_yaw_ = euler_yaw;
+    state.last_euler_pitch_ = euler_pitch;
+    state.last_euler_roll_ = euler_roll;
+    if (!have_imu) {
+        state.imu_yaw_unwrapped_ = euler_yaw;
+        state.imu_yaw_corr_ = 0.0;
+    } else {
+        state.imu_yaw_unwrapped_ = unwrapTo(euler_yaw, state.imu_yaw_unwrapped_, state.imu_yaw_corr_);
+    }
+    state.last_imu_t_ = now;
+    if (!state.have_yaw_angle_) return;
+
+    // 将 MCU 的 yaw 角度外推到 IMU 采样时刻，pitch 使用最近的关节角。
+    const double age = now - state.last_mcu_t_;
+    const double joint_yaw = state.yaw_angle_last_ + state.yaw_omega_last_ * age;
+    const double base_yaw = state.chassis_imu_yaw_unw_ + state.chassis_imu_omega_ * age;
+    const Mat3 head = eulerZXY(euler_yaw, euler_pitch, euler_roll);
+    const Mat3 chain = mul(rotZ(joint_yaw), rotX(state.pitch_joint_));
+    const Mat3 observed = mul(head, trans(chain));
+    double yaw_c, pitch_c, roll_c;
+    matToEulerZXY(observed, yaw_c, pitch_c, roll_c);
+    const double bias_target = std::remainder(yaw_c - base_yaw, 2.0 * M_PI);
+    // 首次观测建立世界航向参考，随后按实际采样间隔做低频修正。
+    if (!state.bias_init_) {
+        state.bias_ = bias_target;
+        state.chassis_pitch_ = pitch_c;
+        state.chassis_roll_ = roll_c;
+        state.bias_init_ = true;
+    } else {
+        const double alpha = -std::expm1(-2.0 * M_PI * IMU_CORRECTION_CUTOFF_HZ * dt);
+        state.bias_ += alpha * std::remainder(bias_target - state.bias_, 2.0 * M_PI);
+        state.chassis_pitch_ += alpha * std::remainder(pitch_c - state.chassis_pitch_, 2.0 * M_PI);
+        state.chassis_roll_ += alpha * std::remainder(roll_c - state.chassis_roll_, 2.0 * M_PI);
+    }
+}
+
+// ============================================================================
+// 高频路径（每个 MCU 包，约 500Hz，直接采用 MCU 测量）
+// ============================================================================
+void YawChassisFusion::onMcuOnTime(double yaw_angle, double yaw_omega, double pitch_angle,
+                                   double chassis_imu_yaw, double chassis_imu_omega,
+                                   std::chrono::steady_clock::time_point sampled_at) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    auto& state = mcu_primary_;
+    const double now = std::chrono::duration<double>(sampled_at.time_since_epoch()).count();
+    const bool first_mcu = !state.have_yaw_angle_;
+    if (!first_mcu && now <= state.last_mcu_t_)
+        throw std::invalid_argument("MCU 采样时间必须严格递增");
+
+    if (first_mcu) {
+        state.chassis_imu_yaw_unw_ = chassis_imu_yaw;
+    } else {
+        state.chassis_imu_yaw_unw_ = unwrapTo(chassis_imu_yaw,
+            state.chassis_imu_yaw_unw_, state.chassis_imu_yaw_corr_);
+    }
+    state.have_yaw_angle_ = true;
+    state.last_mcu_t_ = now;
+    state.pitch_joint_ = pitch_angle;
+    state.chassis_imu_omega_ = chassis_imu_omega;
+    state.yaw_angle_last_ = yaw_angle;
+    state.yaw_omega_last_ = yaw_omega;
+    state.yaw_pos_ = yaw_angle;
+    state.yaw_rate_ = yaw_omega;
+    state.chassis_yaw_unwrapped_ = state.chassis_imu_yaw_unw_ + state.bias_;
+
+    const Mat3 chassis = eulerZXY(state.chassis_yaw_unwrapped_, state.chassis_pitch_, state.chassis_roll_);
+    const Mat3 head = mul(chassis, mul(rotZ(yaw_angle), rotX(pitch_angle)));
+    double world_yaw, world_pitch, world_roll;
+    matToEulerZXY(head, world_yaw, world_pitch, world_roll);
+    if (first_mcu) {
+        state.out_.world_yaw = state.chassis_yaw_unwrapped_ + yaw_angle;
+    }
+    // 在已有世界角度附近选择等效圈数，保持多圈连续。
+    state.out_.world_yaw += std::remainder(world_yaw - state.out_.world_yaw, 2.0 * M_PI);
+
+    state.out_.valid = state.bias_init_;
+    state.out_.chassis_imu_omega = state.chassis_imu_omega_;
+    state.out_.yaw_pos = state.yaw_pos_;
+    state.out_.yaw_rate = state.yaw_rate_;
+    state.out_.chassis_yaw = state.chassis_yaw_unwrapped_;
+    state.out_.chassis_pitch = state.chassis_pitch_;
+    state.out_.chassis_roll = state.chassis_roll_;
 }
 
 } // namespace tcs

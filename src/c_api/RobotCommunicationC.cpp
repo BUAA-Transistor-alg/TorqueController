@@ -120,7 +120,7 @@ TcsRobotFusedData_C tcs_robot_comm_get_fused_data(TcsRobotCommHandle* handle) {
     result.chassis_yaw       = f.chassis_yaw;
     result.chassis_pitch     = f.chassis_pitch;
     result.chassis_roll      = f.chassis_roll;
-    result.imu_yaw_unwrapped = f.imu_yaw_unwrapped;
+    result.imu_yaw_unwrapped = handle->impl.imuYawUnwrapped();
 
     return result;
 }

@@ -86,25 +86,16 @@ ctest --test-dir build --output-on-failure
 
 ### 3.1 构造
 
-`RobotController` 构造函数的可选参数 `feedback_delay_s` 是融合反馈整体滞后的估计秒数，
-默认 `0.0` 关闭补偿。`control_demo.cpp` 的 `FEEDBACK_DELAY_S` 设置为 `0.010` 秒，
-启动时打印当前外推时间；手动比较延迟影响时可分别设置 `0.0`、`0.005`、`0.010` 并重新编译。
-比较期间保持目标轨迹、MPC 权重、模型参数和约束相同。
-
-补偿在构造 MPC 初始状态和参考序列前执行恒速外推：
-`theta += yaw_rate * feedback_delay_s`，
-`imu_yaw += (yaw_rate + chassis_imu_omega) * feedback_delay_s`，角速度保持原值。
-关节位置与世界系云台方向使用相同的估计时刻，底盘旋转也纳入参考转换。
-该参数依赖融合反馈整体滞后的假设，无法自动测量 MCU/IMU 各自的延迟，
-也未建立指令发送到执行的延迟模型。原始接收数据和 `getState().fused` 保留测量语义。
-恒速近似没有估计延迟期间的角加速度；已有角速度偏置也会参与外推。
-该参数目前通过 C++ 构造接口传入。
+编译选项 `IS_INFANTRY_2=ON` 使用 `onMcuOnTime` 和 `onImu`，
+关节角度、关节速度和底盘 yaw 由 MCU 实时更新，头部 IMU 以 0.5Hz 带宽修正底盘姿态。
+`IS_INFANTRY_2=OFF` 使用 `onImuOnTime` 和 `onMcu` 的 IMU 主导融合。
+`getState().fused` 分别返回 `McuPrimaryOutput` 和 `ImuPrimaryOutput`，
+MPC 使用对应分支的反馈及世界方向完成参考转换。
 
 构造函数末尾的 `velocity_residual_scale` 控制角速度惩罚，默认 `0.0` 关闭。
 每个预测步增加残差 `velocity_residual_scale * omega_pred[k]`，
 因此代价增加 `velocity_residual_scale² * omega_pred[k]²`；该项抑制关节角速度，目标速度为零。
-`control_demo.cpp` 通过 `VELOCITY_RESIDUAL_SCALE = 1.4` 启用，实际代价权重为 `1.96`，
-启动时显示系数与权重。残差总数为 `4*N-1`。
+残差总数为 `4*N-1`。
 
 ```cpp
 #include "tcs/RobotController.h"
@@ -222,7 +213,9 @@ int main() {
 | **`pitch_calibration`** | pitch 轴标定工具：采集 IMU pitch 与 MCU pitch 对应关系，用于生成 `tcs::McuDataPreprocessor` 的线性标定参数 |
 | **`tcs_test_c_api_smoke`** | C ABI / 命名空间自检（`ctest -R tcs_c_api_smoke`）：协议布局、CRC 数值、C API 句柄与 MPC 求解器、`tcs::RobotController` 全链路，无硬件可跑 |
 
-运行姿态调试程序：`./build/test_control`。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 显示严格反解姿态，`Esc` 退出。右侧显示安装补偿后的 IMU、原始 MCU、标定后的 MCU、融合与严格反解数据，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。
+运行姿态调试程序：`./build/test_control`。左侧模型显示 IMU 主导融合，中间模型显示 MCU 主导融合，两套算法同时接收相同报文。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 使用各自关节角显示严格反解姿态，`Esc` 退出。右侧同时显示原始 IMU/MCU、两套融合的底盘姿态、关节角度与速度、头部世界 yaw，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。
+
+`test_control` 使用 `McuDataPreprocessor::LinearParams` 中统一定义的四个标定参数，定义位置为 `include/tcs/communication/McuDataPreprocessor.h`。接收 pitch 按 `raw_pitch * recv_pitch_scale + recv_pitch_offset` 转换为关节弧度，界面同时显示原始值与标定后的弧度。`test_control` 只接收数据；发送参数为 `send_pitch_scale` 和 `send_pitch_offset`。主程序在构造时从所选机器人配置传入这四个参数。`IS_INFANTRY_2` 控制 IMU 安装补偿，两套融合结果始终同时显示。
 
 模型使用 ZXY 旋转约定，pitch 绕 x 轴，云台朝向为 +Y。`IS_INFANTRY_2=ON` 时，IMU 安装补偿自动应用于融合输入和白色线框。车辆世界位置固定，几何尺寸与关节高度为示意值，集中定义在 `src/test_control.cpp` 开头。程序没有串口发送调用。默认字体路径为 `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`，可以通过 `--font PATH` 指定；`--frames N --screenshot PATH.bmp` 可在运行指定帧数后保存窗口截图并退出。
 

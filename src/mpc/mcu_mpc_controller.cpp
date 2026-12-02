@@ -13,13 +13,13 @@ McuMpcController::McuMpcController(RobotCommunication* comm, double dt_control, 
                                    double max_torque, double max_torque_rate,
                                    double Q, double R, double Rd, int max_iter,
                                    double integral_gain, double loop_period,
-                                   double smooth_eps, double feedback_delay_s,
+                                   double smooth_eps,
                                    double velocity_residual_scale)
     : comm_(comm),
       mpc_(comm, dt_control, N,
            J, tau_c, b, tau_d,
            max_torque, max_torque_rate,
-           Q, R, Rd, max_iter, integral_gain, smooth_eps, feedback_delay_s,
+           Q, R, Rd, max_iter, integral_gain, smooth_eps,
            velocity_residual_scale),
       loop_period_(loop_period)
 {}
@@ -47,17 +47,17 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
                            std::optional<std::uint64_t> plan_id) {
     if (frame_id.has_value() != plan_id.has_value())
         throw std::invalid_argument("McuMpcController::set: frame_id 和 plan_id 必须同时提供或同时省略");
-    // target_yaw 自动转换到与 imu_yaw_unwrapped 角度差最小的等效角：
-    //   target_adj = imu_yaw + remainder(target_yaw − imu_yaw, 2π)
-    //   - |target_adj − imu_yaw_unwrapped| ≤ π（角度差最小）
-    //   - target_adj ≡ target_yaw (mod 2π)（与 target_yaw 同向/同角度）
-    //   避免参考序列引入整圈偏差
-    double imu_yaw = 0.0;
+    // 使用所选融合分支的头部世界方向，选择最近的目标等效圈数。
+    double world_yaw = 0.0;
     if (comm_) {
         auto fused = comm_->getFused();
-        if (fused.valid) imu_yaw = fused.imu_yaw_unwrapped;
+#if IS_INFANTRY_2
+        if (fused.valid) world_yaw = fused.world_yaw;
+#else
+        if (fused.valid) world_yaw = fused.imu_yaw_unwrapped;
+#endif
     }
-    double target_adj = imu_yaw + std::remainder(target_yaw - imu_yaw, 2.0 * M_PI);
+    double target_adj = world_yaw + std::remainder(target_yaw - world_yaw, 2.0 * M_PI);
 
     std::lock_guard<std::mutex> lock(set_mtx_);
     frame_id_ = frame_id;
@@ -78,7 +78,7 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
 }
 
 // 序列版 set：不截断，三个序列各自独立存储；
-// target_yaw 序列：第一个值 remainder 到 imu_yaw ±π 内，后续值 remainder 到前一个值 ±π 内
+// target_yaw 序列：首个目标接近当前世界方向，后续目标接近前一个目标。
 void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
                            const std::vector<double>& target_yaw_seq,
                            const std::vector<double>& pitch_seq,
@@ -90,11 +90,14 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
         throw std::invalid_argument("McuMpcController::set: frame_id 和 plan_id 必须同时提供或同时省略");
     if (target_yaw_seq.size() > std::numeric_limits<std::uint32_t>::max())
         throw std::length_error("McuMpcController::set: yaw 序列长度超过参考下标范围");
-    // imu_yaw（第一个 target 值的 wrap 基准）
-    double imu_yaw = 0.0;
+    double world_yaw = 0.0;
     if (comm_) {
         auto fused = comm_->getFused();
-        if (fused.valid) imu_yaw = fused.imu_yaw_unwrapped;
+#if IS_INFANTRY_2
+        if (fused.valid) world_yaw = fused.world_yaw;
+#else
+        if (fused.valid) world_yaw = fused.imu_yaw_unwrapped;
+#endif
     }
 
     std::lock_guard<std::mutex> lock(set_mtx_);
@@ -106,7 +109,7 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
     integral_enable_      = integral_enable;
 
     target_yaw_seq_.clear();
-    double prev = imu_yaw;
+    double prev = world_yaw;
     for (double v : target_yaw_seq) {
         prev = prev + std::remainder(v - prev, 2.0 * M_PI);
         target_yaw_seq_.push_back(prev);
