@@ -38,6 +38,8 @@ public:
         double omega  = 0.0;  // 第一步预测速度 (rad/s)
     };
 
+    // dt_sim 为内部积分步长上限，按控制周期等分，并限制为最多 1ms。
+    // 同时根据摩擦曲线最大斜率限制步长，避免近零速度的数值反向放大。
     MPCController(double dt_control, double dt_sim,
                   double J, double tau_c, double b, double tau_d,
                   double max_torque, double max_torque_rate,
@@ -98,6 +100,8 @@ public:
 
 private:
     friend class MPCCostFunctor;
+    static constexpr double MAX_INTEGRATION_STEP_S = 0.001;
+    static constexpr double FRICTION_SLOPE = 100.0;
     double dt_control_, dt_sim_;
     int    steps_per_control_;
     double J_, tau_c_, b_, tau_d_;
@@ -121,8 +125,7 @@ private:
     // 摩擦力矩（软符号 tanh；tanh 依赖 ADL：double → ::tanh，Jet → ceres::tanh）
     template <typename T>
     T frictionTorque(const T& omega) const {
-        const double lambda_omega = 100.0;
-        T soft_sign = tanh(lambda_omega * omega);
+        T soft_sign = tanh(FRICTION_SLOPE * omega);
         return -soft_sign * tau_c_ - b_ * omega;
     }
 

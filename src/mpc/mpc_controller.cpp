@@ -2,13 +2,14 @@
 
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <ceres/ceres.h>
 
 namespace tcs {
 
 // ------------------------------------------------------------
-// Ceres 代价函数（增量重参数化：d[0]=u[0]，d[k]=u[k]-u[k-1]）
+// Ceres 代价函数（增量重参数化：d[0]=u[0]-上次力矩，d[k]=u[k]-u[k-1]）
 // 模板化 operator()：T = ceres::Jet 时由 DynamicAutoDiffCostFunction
 // 通过链式法则自动求导（动力学经 predictTrajectory 模板传播梯度）。
 // ------------------------------------------------------------
@@ -82,14 +83,29 @@ MPCController::MPCController(double dt_control, double dt_sim,
       N_(N), Q_(Q), R_(R), Rd_(Rd), max_iter_(max_iter),
       smooth_eps_(smooth_eps), velocity_residual_scale_(velocity_residual_scale)
 {
+    if (!std::isfinite(dt_control_) || dt_control_ <= 0.0 ||
+        !std::isfinite(dt_sim_) || dt_sim_ <= 0.0 ||
+        !std::isfinite(J_) || J_ <= 0.0 ||
+        !std::isfinite(tau_c_) || tau_c_ < 0.0 ||
+        !std::isfinite(b_) || b_ < 0.0) {
+        throw std::invalid_argument("MPC requires positive finite time steps and inertia, and nonnegative finite friction");
+    }
     if (!std::isfinite(velocity_residual_scale_) || velocity_residual_scale_ < 0.0) {
         throw std::invalid_argument("velocity_residual_scale must be finite and nonnegative");
     }
-    double ratio = dt_control_ / dt_sim_;
-    steps_per_control_ = static_cast<int>(std::round(ratio));
-    if (std::abs(steps_per_control_ * dt_sim_ - dt_control_) > 1e-9) {
-        throw std::invalid_argument("dt_control must be an integer multiple of dt_sim");
+    const double friction_slope = FRICTION_SLOPE * tau_c_ + b_;
+    if (!std::isfinite(friction_slope)) {
+        throw std::invalid_argument("MPC friction slope must be finite");
     }
+    double max_step = std::min(dt_sim_, MAX_INTEGRATION_STEP_S);
+    if (friction_slope > 0.0) max_step = std::min(max_step, J_ / friction_slope);
+    const double substeps = std::ceil(dt_control_ / max_step);
+    if (!std::isfinite(substeps) || substeps > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("MPC integration requires too many substeps");
+    }
+    steps_per_control_ = static_cast<int>(substeps);
+    // 等分实际控制周期，保证每个预测点的时间和力矩变化率约束使用同一周期。
+    dt_sim_ = dt_control_ / steps_per_control_;
     rate_step_ = max_torque_rate_ * dt_control_;
     prev_u_seq_.assign(N_, 0.0);
 }

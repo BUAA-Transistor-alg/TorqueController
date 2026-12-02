@@ -11,7 +11,7 @@ YawMpcController::YawMpcController(RobotCommunication* comm, double dt_control, 
                                    double integral_gain, double smooth_eps,
                                    double velocity_residual_scale)
     : comm_(comm), dt_(dt_control), N_(N), integral_gain_(integral_gain),
-      // 与实车脚本一致：MPC 的 dt_sim = dt_control（每个控制周期一个仿真子步）
+      // MPC 内部按最多 1ms 和摩擦稳定条件细分，预测点间隔仍为 dt_control。
       mpc_(dt_control, dt_control, J, tau_c, b, tau_d,
            max_torque, max_torque_rate, N, Q, R, Rd, max_iter, smooth_eps,
            velocity_residual_scale)

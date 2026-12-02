@@ -86,6 +86,11 @@ ctest --test-dir build --output-on-failure
 
 ### 3.1 构造
 
+MPC 的预测点和力矩约束按控制周期计算。内部动力学采用子步积分，步长不超过 1ms，
+同时不超过 `J / (100 * tau_c + b)`，随后等分控制周期。
+当前 Infantry2 参数下，每个 10ms 控制周期使用十个 1ms 子步；20 个预测点覆盖 200ms。
+纯 MPC 接口的 `dt_sim` 表示请求的步长上限。
+
 编译选项 `IS_INFANTRY_2=ON` 使用 `onMcuOnTime` 和 `onImu`，
 MCU 接收预处理将 `yaw_omega` 加上 `0.05 rad/s` 进行零点修正，原始诊断报文保留接收值。
 关节角度、关节速度和底盘 yaw 由 MCU 实时更新，头部 IMU 以 0.5Hz 带宽修正底盘姿态。

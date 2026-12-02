@@ -218,7 +218,7 @@ typedef struct {
     double omega;   // 第一步预测速度 (rad/s)
 } TcsMpcStepResult_C;
 
-// 创建纯 MPC 求解器（dt_sim 通常与 dt_control 相同；模型:
+// 创建纯 MPC 求解器（dt_sim 为内部步长上限，最多 1ms，并受摩擦稳定条件约束；模型:
 //   J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d，λ=100）
 // smooth_eps: 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，很小正数）
 TcsMpcControllerHandle_C tcs_mpc_controller_create(double dt_control, double dt_sim,

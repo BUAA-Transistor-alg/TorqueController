@@ -173,3 +173,7 @@ add_test(NAME tcs_imu_mount COMMAND tcs_test_imu_mount)
 add_executable(tcs_test_mpc_velocity_penalty tests/test_mpc_velocity_penalty.cpp)
 target_link_libraries(tcs_test_mpc_velocity_penalty PRIVATE tcs::robot_comm_c)
 add_test(NAME tcs_mpc_velocity_penalty COMMAND tcs_test_mpc_velocity_penalty)
+
+add_executable(tcs_test_mpc_integration tests/test_mpc_integration.cpp)
+target_link_libraries(tcs_test_mpc_integration PRIVATE tcs::robot_comm_c)
+add_test(NAME tcs_mpc_integration COMMAND tcs_test_mpc_integration)

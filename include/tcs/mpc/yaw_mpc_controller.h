@@ -37,7 +37,7 @@ public:
         std::vector<double> pred_sequence;  // 本次预测位置序列（N 个，不含当前）
     };
 
-    // dt_control: 控制周期（MPC 的 dt_control 与 dt_sim 相同）
+    // dt_control: 控制周期；模型内部积分按最多 1ms 和摩擦稳定条件细分。
     // N: 预测步数
     // integral_gain: 积分比例系数（默认 0.01）
     // smooth_eps: 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，默认 1e-6）

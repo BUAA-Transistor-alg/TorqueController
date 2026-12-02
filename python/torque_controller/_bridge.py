@@ -321,7 +321,8 @@ class TcsMcuMpcController:
 class TcsMPCController:
     """MPCController（C++ 侧 tcs::MPCController；纯求解器，不依赖通信）的 Python 封装。
 
-    模型: J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d（λ=100，dt_sim 通常等于 dt_control）。
+    模型: J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d（λ=100）。
+    dt_sim 为内部积分步长上限，实际按控制周期等分，最多 1ms，并受摩擦稳定条件约束。
     目标函数: 位置跟踪误差用平滑绝对值 sqrt(err²+a)（smooth_eps 参数，很小的正数），
     控制量（R）与力矩变化率（Rd）惩罚保持均方误差。
     每步调用 step(theta, omega, theta_ref)：theta/omega 为当前状态，
