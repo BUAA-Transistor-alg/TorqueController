@@ -1,3 +1,4 @@
 build/
 __pycache__/
 *Zone.Identifier
+data/belt_sysid_samples/

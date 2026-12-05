@@ -43,4 +43,6 @@ from torque_controller._bridge import (
     TcsMcuReceivePacket,
     TcsImuSendPacket,
     TcsImuReceivePacket,
+    TcsImuReceiveRecord,
+    TcsMcuReceiveRecord,
 )

@@ -6,7 +6,7 @@
 //   3. tcs_robot_comm_send_to_mcu / send_to_imu 发送数据
 //   4. tcs_robot_comm_destroy() 销毁
 //
-// 注意：所有结构体为 #pragma pack(1)，与 Protocol.hpp 内存布局严格一致
+// 协议包使用 #pragma pack(1)，与 Protocol.hpp 内存布局一致；聚合记录使用自然内存布局。
 
 #ifndef TCS_ROBOT_COMMUNICATION_C_H
 #define TCS_ROBOT_COMMUNICATION_C_H
@@ -98,6 +98,22 @@ typedef struct {
     TcsMcuReceivePacket_C mcu_packet;
 } TcsRobotLatestData_C;
 
+// 原始接收记录按独立采样时刻保存；MCU 同时给出默认标定后的数据。
+#define TCS_RECEIVE_RECORD_CAPACITY 4096
+typedef struct {
+    uint64_t sample_id;
+    int64_t received_at_ns;
+    TcsImuReceivePacket_C packet;
+    TcsImuReceivePacket_C mount_compensated;
+} TcsImuReceiveRecord_C;
+
+typedef struct {
+    uint64_t sample_id;
+    int64_t received_at_ns;
+    TcsMcuReceivePacket_C packet;
+    TcsMcuReceivePacket_C processed;
+} TcsMcuReceiveRecord_C;
+
 // ── 编译配置选定的融合输出，保留原始头部 IMU 测量字段 ──
 typedef struct {
     bool   valid;                // 所选融合分支已就绪
@@ -138,6 +154,15 @@ void tcs_robot_comm_destroy(TcsRobotCommHandle* handle);
 
 // 获取最新 IMU 和 MCU 数据（MCU 接收数据会在此处做预处理）
 TcsRobotLatestData_C tcs_robot_comm_get_latest_data(TcsRobotCommHandle* handle);
+
+// 时间戳与接收记录使用同一个 C++ steady_clock。
+int64_t tcs_steady_clock_now_ns(void);
+bool tcs_robot_comm_set_recording(TcsRobotCommHandle* handle, bool enabled);
+// 缓冲区容量至少为 TCS_RECEIVE_RECORD_CAPACITY；取出后清空对应接收队列。
+bool tcs_robot_comm_take_imu_records(TcsRobotCommHandle* handle,
+    TcsImuReceiveRecord_C* output, uint32_t capacity, uint32_t* count, uint64_t* dropped);
+bool tcs_robot_comm_take_mcu_records(TcsRobotCommHandle* handle,
+    TcsMcuReceiveRecord_C* output, uint32_t capacity, uint32_t* count, uint64_t* dropped);
 
 // 获取融合输出（高频 yaw 位置/速度 + 底盘姿态）
 TcsRobotFusedData_C tcs_robot_comm_get_fused_data(TcsRobotCommHandle* handle);

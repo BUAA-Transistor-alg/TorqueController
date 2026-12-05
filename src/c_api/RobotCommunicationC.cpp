@@ -5,6 +5,7 @@
 // 用到的 C++ 类型一律写成 tcs::... 全限定名（与 C 类型 Tcs..._C 明确区分）。
 
 #include "tcs/c_api/RobotCommunicationC.h"
+#include "ReceiveRecordConversion.h"
 #include "tcs/communication/Communications.hpp"
 #include "tcs/mpc/mpc_controller.h"
 #include "tcs/mpc/yaw_mpc_controller.h"
@@ -89,6 +90,40 @@ TcsRobotCommHandle* tcs_robot_comm_create(void) {
 
 void tcs_robot_comm_destroy(TcsRobotCommHandle* handle) {
     delete handle;
+}
+
+int64_t tcs_steady_clock_now_ns(void) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool tcs_robot_comm_set_recording(TcsRobotCommHandle* handle, bool enabled) {
+    if (!handle) return false;
+    handle->impl.setImuRecordingEnabled(enabled);
+    handle->impl.setMcuRecordingEnabled(enabled);
+    return true;
+}
+
+bool tcs_robot_comm_take_imu_records(TcsRobotCommHandle* handle,
+    TcsImuReceiveRecord_C* output, uint32_t capacity, uint32_t* count, uint64_t* dropped) {
+    if (!handle || !output || !count || !dropped || capacity < TCS_RECEIVE_RECORD_CAPACITY) return false;
+    const auto batch = handle->impl.takeImuRecords();
+    if (batch.samples.size() > capacity) throw std::length_error("IMU 批量读取缓冲区不足");
+    *count = static_cast<uint32_t>(batch.samples.size());
+    *dropped = batch.dropped_samples;
+    for (std::size_t i = 0; i < batch.samples.size(); ++i) output[i] = tcs::detail::toCRecord(batch.samples[i]);
+    return true;
+}
+
+bool tcs_robot_comm_take_mcu_records(TcsRobotCommHandle* handle,
+    TcsMcuReceiveRecord_C* output, uint32_t capacity, uint32_t* count, uint64_t* dropped) {
+    if (!handle || !output || !count || !dropped || capacity < TCS_RECEIVE_RECORD_CAPACITY) return false;
+    const auto batch = handle->impl.takeMcuRecords();
+    if (batch.samples.size() > capacity) throw std::length_error("MCU 批量读取缓冲区不足");
+    *count = static_cast<uint32_t>(batch.samples.size());
+    *dropped = batch.dropped_samples;
+    for (std::size_t i = 0; i < batch.samples.size(); ++i) output[i] = tcs::detail::toCRecord(batch.samples[i]);
+    return true;
 }
 
 TcsRobotLatestData_C tcs_robot_comm_get_latest_data(TcsRobotCommHandle* handle) {

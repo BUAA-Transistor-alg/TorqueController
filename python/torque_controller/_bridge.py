@@ -128,6 +128,16 @@ class TcsRobotLatestData(Structure):
     ]
 
 
+class TcsImuReceiveRecord(Structure):
+    _fields_ = [("sample_id", ctypes.c_uint64), ("received_at_ns", ctypes.c_int64),
+                ("packet", TcsImuReceivePacket), ("mount_compensated", TcsImuReceivePacket)]
+
+
+class TcsMcuReceiveRecord(Structure):
+    _fields_ = [("sample_id", ctypes.c_uint64), ("received_at_ns", ctypes.c_int64),
+                ("packet", TcsMcuReceivePacket), ("processed", TcsMcuReceivePacket)]
+
+
 class TcsRobotStrictPose(Structure):
     """严格反解数据包（独立输出）：所有角度 wrap 到 (-π,π]；始终有效，
     缺失数据以 0 参与；R_imu = R_chassis·Rz(yaw_pos)·Rx(pitch_angle) 恒成立"""
@@ -198,6 +208,16 @@ _lib.tcs_robot_comm_send_to_mcu.restype        = c_bool
 _lib.tcs_robot_comm_send_to_imu.argtypes       = [ctypes.c_void_p, ctypes.POINTER(TcsImuSendPacket)]
 _lib.tcs_robot_comm_send_to_imu.restype        = c_bool
 _lib.tcs_robot_comm_stop.argtypes              = [ctypes.c_void_p]
+
+_lib.tcs_steady_clock_now_ns.argtypes = []
+_lib.tcs_steady_clock_now_ns.restype = ctypes.c_int64
+_lib.tcs_robot_comm_set_recording.argtypes = [ctypes.c_void_p, c_bool]
+_lib.tcs_robot_comm_set_recording.restype = c_bool
+for _name, _record in [("imu", TcsImuReceiveRecord), ("mcu", TcsMcuReceiveRecord)]:
+    _function = getattr(_lib, "tcs_robot_comm_take_" + _name + "_records")
+    _function.argtypes = [ctypes.c_void_p, ctypes.POINTER(_record), ctypes.c_uint32,
+                          ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64)]
+    _function.restype = c_bool
 
 _lib.tcs_yaw_mpc_create.argtypes = [
     ctypes.c_void_p,                       # TcsRobotCommHandle*
@@ -387,6 +407,32 @@ class TcsRobotCommunication:
     def get_latest_data(self) -> TcsRobotLatestData:
         return _lib.tcs_robot_comm_get_latest_data(self._handle)
 
+    @staticmethod
+    def steady_clock_now_ns():
+        return int(_lib.tcs_steady_clock_now_ns())
+
+    def set_recording_enabled(self, enabled):
+        if not _lib.tcs_robot_comm_set_recording(self._handle, bool(enabled)):
+            raise RuntimeError("无法设置原始报文采集状态")
+
+    def _take_records(self, name, record_type):
+        capacity = 4096
+        buffer = (record_type * capacity)()
+        count, dropped = ctypes.c_uint32(), ctypes.c_uint64()
+        function = getattr(_lib, "tcs_robot_comm_take_" + name + "_records")
+        if not function(self._handle, buffer, capacity, ctypes.byref(count), ctypes.byref(dropped)):
+            raise RuntimeError("无法读取 " + name + " 原始报文")
+        if count.value > capacity:
+            raise RuntimeError("原始报文返回数量超过缓冲区")
+        # 仅复制有效记录，避免长期持有整个容量缓冲区。
+        return (record_type * count.value).from_buffer_copy(buffer), int(dropped.value)
+
+    def take_imu_records(self):
+        return self._take_records("imu", TcsImuReceiveRecord)
+
+    def take_mcu_records(self):
+        return self._take_records("mcu", TcsMcuReceiveRecord)
+
     def get_fused_data(self) -> TcsRobotFusedData:
         return _lib.tcs_robot_comm_get_fused_data(self._handle)
 
@@ -424,3 +470,5 @@ class TcsRobotCommunication:
 assert ctypes.sizeof(TcsMcuSendPacket) == 28, f"TcsMcuSendPacket size mismatch: {ctypes.sizeof(TcsMcuSendPacket)}"
 assert ctypes.sizeof(TcsMcuReceivePacket) == 38, f"TcsMcuReceivePacket size mismatch: {ctypes.sizeof(TcsMcuReceivePacket)}"
 assert ctypes.sizeof(TcsImuReceivePacket) == 60, f"TcsImuReceivePacket size mismatch: {ctypes.sizeof(TcsImuReceivePacket)}"
+assert ctypes.sizeof(TcsImuReceiveRecord) == 136
+assert ctypes.sizeof(TcsMcuReceiveRecord) == 96
