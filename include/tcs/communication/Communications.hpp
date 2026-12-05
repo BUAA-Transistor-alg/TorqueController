@@ -176,8 +176,16 @@ public:
 
     // 编译配置选择控制反馈，两个分支保留各自的输出类型。
 #if IS_INFANTRY_2
-    YawChassisFusion::McuPrimaryOutput getFused() const {
+    YawChassisFusion::McuPrimaryOutput getMCU() const {
         return fusion_.mcuPrimaryOutput();
+    }
+
+    YawChassisFusion::StrictPose getIMU() const {
+        return fusion_.strictPose();
+    }
+
+    YawChassisFusion::McuPrimaryOutput getFused() const {
+        return getMCU();
     }
 #else
     YawChassisFusion::ImuPrimaryOutput getFused() const {

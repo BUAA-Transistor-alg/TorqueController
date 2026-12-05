@@ -14,13 +14,21 @@ McuMpcController::McuMpcController(RobotCommunication* comm, double dt_control, 
                                    double Q, double R, double Rd, int max_iter,
                                    double integral_gain, double loop_period,
                                    double smooth_eps,
-                                   double velocity_residual_scale)
+                                   double velocity_residual_scale
+#if IS_INFANTRY_2
+                                   , const TwoInertiaParams& two_inertia
+#endif
+                                   )
     : comm_(comm),
       mpc_(comm, dt_control, N,
            J, tau_c, b, tau_d,
            max_torque, max_torque_rate,
            Q, R, Rd, max_iter, integral_gain, smooth_eps,
-           velocity_residual_scale),
+           velocity_residual_scale
+#if IS_INFANTRY_2
+           , two_inertia
+#endif
+           ),
       loop_period_(loop_period)
 {}
 
@@ -191,6 +199,10 @@ void McuMpcController::loop() {
         }
 
         // mpc 求解（序列模式传整个目标缓冲；内部读融合状态）
+#if IS_INFANTRY_2
+        mpc_.setActuationEnabled(aa);
+        if (!aa) integral_enable=false;
+#endif
         auto res = seq_buf.empty() ? mpc_.step(target_yaw, integral_enable)
                                    : mpc_.step(seq_buf, integral_enable);
 
@@ -203,9 +215,18 @@ void McuMpcController::loop() {
         pkt.yaw_target_angle   = res.yaw_target_angle;
         pkt.yaw_target_velocity = static_cast<float>(res.yaw_target_velocity);
         pkt.yaw_torque         = static_cast<float>(res.yaw_torque);
+#if IS_INFANTRY_2
+        if (!res.valid || !aa) { pkt.auto_aim_enable=0; pkt.fire=0; pkt.yaw_torque=0; }
+#endif
         const auto command_submitted_at = std::chrono::steady_clock::now();
         std::optional<bool> command_send_succeeded;
         if (comm_) command_send_succeeded = comm_->sendToMcu(pkt);
+#if IS_INFANTRY_2
+        if (command_send_succeeded && *command_send_succeeded)
+            mpc_.commandSent(pkt.yaw_torque,command_submitted_at);
+        else if (comm_ && res.valid)
+            throw std::runtime_error("双惯量控制指令发送失败");
+#endif
         const auto finished_at = std::chrono::steady_clock::now();
 
         // 缓存最新结果（供显示）
@@ -214,7 +235,11 @@ void McuMpcController::loop() {
             last_state_.stamp               = stamp;
             last_state_.yaw_target_angle    = res.yaw_target_angle;
             last_state_.yaw_target_velocity = res.yaw_target_velocity;
+#if IS_INFANTRY_2
+            last_state_.yaw_torque          = pkt.yaw_torque;
+#else
             last_state_.yaw_torque          = res.yaw_torque;
+#endif
             last_state_.delayed_target      = res.delayed_target;
             last_state_.integral            = mpc_.integral();
             last_state_.ref_sequence        = res.ref_sequence;

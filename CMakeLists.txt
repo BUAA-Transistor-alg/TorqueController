@@ -79,6 +79,9 @@ set(TCS_MPC_SOURCES
     src/mpc/mcu_mpc_controller.cpp
     src/common/FrameRateCounter.cpp
 )
+if(IS_INFANTRY_2)
+    list(APPEND TCS_MPC_SOURCES src/mpc/two_inertia_mpc.cpp)
+endif()
 
 # ============================================================================
 # C API + 一体化封装动态库（c_api/ + src/RobotController.cpp；供 Python 与外部 cpp）

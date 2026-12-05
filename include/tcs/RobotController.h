@@ -125,7 +125,11 @@ public:
                     const McuDataPreprocessor::LinearParams& mcu_linear_params,
                     bool sequence_mode = false,
                     double smooth_eps = 1e-6,
-                    double velocity_residual_scale = 0.0);
+                    double velocity_residual_scale = 0.0
+#if IS_INFANTRY_2
+                    , const TwoInertiaParams& two_inertia = TwoInertiaParams{}
+#endif
+                    );
     ~RobotController();
 
     // 统一获取：mcu/imu 原始 + 融合输出 + mpc 状态（含参考/预测序列与积分值）

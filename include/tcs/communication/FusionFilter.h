@@ -71,6 +71,12 @@ public:
     // 姿态数据包：按底盘置信尺度求解最小修正，通过构造保证头部姿态闭合。
     // IMU 主导分支直接反解底盘；角度输出 wrap 到 (-π, π]。
     struct StrictPose {
+        // MCU 主导分支中，与以下姿态输入对应的 IMU 报文观测。
+        bool imu_valid = false;
+        std::chrono::steady_clock::time_point imu_received_at{};
+        double gx = 0.0;
+        double gy = 0.0;
+        double gz = 0.0;
         // ── 反解输入快照（wrap 到 (-π, π]）──
         double imu_euler_yaw = 0.0;
         double imu_euler_pitch = 0.0;
@@ -106,6 +112,7 @@ public:
 
     struct McuPrimaryOutput {
         bool   valid = false;           // 首次 IMU 低频姿态修正后，在 MCU 更新时就绪
+        std::chrono::steady_clock::time_point received_at{}; // 对应 MCU 报文的上位机接收时间
         double yaw_pos = 0.0;            // MCU 编码器 yaw 关节角度，rad，多圈连续
         double yaw_rate = 0.0;           // MCU 编码器 yaw 关节角速度，rad/s
         double chassis_yaw = 0.0;        // MCU 航向加低频修正后的底盘世界 yaw，rad，多圈连续
@@ -162,6 +169,10 @@ public:
 
 private:
     static double nowSeconds();
+
+    // 调用方持有 mtx_；仅复制输入，求解由 resolveStrictPose 在锁外执行。
+    StrictPose strictPoseInputLocked() const;
+    static StrictPose resolveStrictPose(StrictPose pose);
 
     // 使用 Ceres 最小化加权底盘修正，关节角从编码器附近求解并严格闭合姿态链。
     static StrictPose solveJointPose(const StrictPose& pose, const McuPoseAtImu& reference);
@@ -231,6 +242,10 @@ private:
         double last_euler_yaw_ = 0.0;           // 最近头部 IMU 世界 yaw 测量，rad
         double last_euler_pitch_ = 0.0;         // 最近头部 IMU 世界 pitch 测量，rad
         double last_euler_roll_ = 0.0;          // 最近头部 IMU 世界 roll 测量，rad
+        double last_gx_ = 0.0;                  // 最近头部 IMU 本体 x 轴角速度，rad/s
+        double last_gy_ = 0.0;                  // 最近头部 IMU 本体 y 轴角速度，rad/s
+        double last_gz_ = 0.0;                  // 最近头部 IMU 本体 z 轴角速度，rad/s
+        std::chrono::steady_clock::time_point last_imu_sampled_at_{}; // 对应报文的上位机接收时间
     } mcu_primary_;
 
     static constexpr double IMU_CORRECTION_CUTOFF_HZ = 0.5;

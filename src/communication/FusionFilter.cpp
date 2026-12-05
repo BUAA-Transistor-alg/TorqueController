@@ -168,7 +168,15 @@ double YawChassisFusion::imuYawUnwrapped() const {
 
 // 同一把锁内读取 IMU 与时间匹配参考，完成快照后执行关节角求解。
 YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
-    std::unique_lock<std::mutex> lock(mtx_);
+    StrictPose pose;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        pose = strictPoseInputLocked();
+    }
+    return resolveStrictPose(pose);
+}
+
+YawChassisFusion::StrictPose YawChassisFusion::strictPoseInputLocked() const {
 #if IS_INFANTRY_2
     const auto& state = mcu_primary_;
 #else
@@ -176,6 +184,11 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
 #endif
     StrictPose sp;
 #if IS_INFANTRY_2
+    sp.imu_valid = state.last_imu_t_ >= 0.0;
+    sp.imu_received_at = state.last_imu_sampled_at_;
+    sp.gx = state.last_gx_;
+    sp.gy = state.last_gy_;
+    sp.gz = state.last_gz_;
     sp.mcu_at_imu = state.mcu_at_imu_;
 #endif
 
@@ -193,16 +206,19 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
     sp.yaw_pos = yp;
     sp.pitch_angle = pa;
 
+    return sp;
+}
+
+YawChassisFusion::StrictPose YawChassisFusion::resolveStrictPose(StrictPose sp) {
 #if IS_INFANTRY_2
     if (sp.mcu_at_imu) {
-        lock.unlock();
         return solveJointPose(sp, *sp.mcu_at_imu);
     }
 #endif
 
     // ── 严格反解（wrap 不影响 sin/cos，结果等价）──
-    Mat3 R_head = eulerZXY(yi, pi, ri);
-    Mat3 R_chain = mul(rotZ(yp), rotX(pa));
+    Mat3 R_head = eulerZXY(sp.imu_euler_yaw, sp.imu_euler_pitch, sp.imu_euler_roll);
+    Mat3 R_chain = mul(rotZ(sp.yaw_pos), rotX(sp.pitch_angle));
     Mat3 R_ch = mul(R_head, trans(R_chain));
     double cy, cp_, cr;
     matToEulerZXY(R_ch, cy, cp_, cr);
@@ -428,9 +444,6 @@ void YawChassisFusion::onMcu(double yaw_angle, double yaw_omega, double pitch_an
 void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_roll,
                              double gx, double gy, double gz,
                              std::chrono::steady_clock::time_point sampled_at) {
-    (void)gx;
-    (void)gy;
-    (void)gz;
     std::lock_guard<std::mutex> lock(mtx_);
     auto& state = mcu_primary_;
     const double now = std::chrono::duration<double>(sampled_at.time_since_epoch()).count();
@@ -442,6 +455,10 @@ void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_
     state.last_euler_yaw_ = euler_yaw;
     state.last_euler_pitch_ = euler_pitch;
     state.last_euler_roll_ = euler_roll;
+    state.last_gx_ = gx;
+    state.last_gy_ = gy;
+    state.last_gz_ = gz;
+    state.last_imu_sampled_at_ = sampled_at;
     if (!have_imu) {
         state.imu_yaw_unwrapped_ = euler_yaw;
         state.imu_yaw_corr_ = 0.0;
@@ -521,6 +538,7 @@ void YawChassisFusion::onMcuOnTime(double yaw_angle, double yaw_omega, double pi
     state.out_.world_yaw += std::remainder(world_yaw - state.out_.world_yaw, 2.0 * M_PI);
 
     state.out_.valid = state.bias_init_;
+    state.out_.received_at = sampled_at;
     state.out_.chassis_imu_omega = state.chassis_imu_omega_;
     state.out_.yaw_pos = state.yaw_pos_;
     state.out_.yaw_rate = state.yaw_rate_;

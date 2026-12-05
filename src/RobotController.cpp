@@ -9,14 +9,22 @@ RobotController::RobotController(double dt_control, int N,
                                  double integral_gain, double mpc_loop_period,
                                  const McuDataPreprocessor::LinearParams& mcu_linear_params,
                                  bool sequence_mode, double smooth_eps,
-                                 double velocity_residual_scale)
+                                 double velocity_residual_scale
+#if IS_INFANTRY_2
+                                 , const TwoInertiaParams& two_inertia
+#endif
+                                 )
     : sequence_mode_(sequence_mode),
       comm_(mcu_linear_params),
       mcu_mpc_(&comm_, dt_control, N,
                J, tau_c, b, tau_d,
                max_torque, max_torque_rate,
                Q, R, Rd, max_iter, integral_gain, mpc_loop_period, smooth_eps,
-               velocity_residual_scale)
+               velocity_residual_scale
+#if IS_INFANTRY_2
+               , two_inertia
+#endif
+               )
 {
     mcu_mpc_.start();   // 启动后台发送线程（周期 = mpc_loop_period）
 }

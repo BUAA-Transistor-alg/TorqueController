@@ -36,11 +36,19 @@ constexpr double TAU_D  = 0.0;
 constexpr double MAX_TORQUE      = 1.0;
 constexpr double MAX_TORQUE_RATE = 40.0;
 constexpr double Q = 5.0;
+#if IS_INFANTRY_2
+constexpr double R = 0.05;
+#else
 constexpr double R = 0.01;
+#endif
 constexpr double Rd = 0.1;
 constexpr int    MAX_ITER = 30;
 // 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)；很小正数）
+#if IS_INFANTRY_2
+constexpr double SMOOTH_EPS = 1e-4;
+#else
 constexpr double SMOOTH_EPS = 1e-6;
+#endif
 
 // ── 正弦目标 ──
 // target_yaw: ±30° 正弦
@@ -100,7 +108,12 @@ int main() {
         // 设置发送参数 + mpc 目标（后台线程 100Hz 求解并发送）
         double yaw   = targetYaw(t);
         double pitch = targetPitch(t);
-        rc.set(/*auto_aim_enable=*/true, /*yaw_torque_only_mode=*/false,
+        rc.set(/*auto_aim_enable=*/true, /*yaw_torque_only_mode=*/
+#if IS_INFANTRY_2
+               true,
+#else
+               false,
+#endif
                yaw, pitch, /*fire=*/false, /*integral_enable=*/false);
 
         // 每 0.1s 打印一次

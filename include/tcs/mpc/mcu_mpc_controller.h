@@ -111,7 +111,11 @@ public:
                      double integral_gain = 0.01,
                      double loop_period = 0.01,
                      double smooth_eps = 1e-6,
-                     double velocity_residual_scale = 0.0);
+                     double velocity_residual_scale = 0.0
+#if IS_INFANTRY_2
+                     , const TwoInertiaParams& two_inertia = TwoInertiaParams{}
+#endif
+                     );
     ~McuMpcController();
 
     void start();   // 启动后台发送线程（可重复调用，幂等）
@@ -157,8 +161,13 @@ private:
 
     // 设置参数锁（后台线程读取）
     mutable std::mutex set_mtx_;
+#if IS_INFANTRY_2
+    bool   auto_aim_enable_ = false;
+    bool   yaw_torque_only_mode_ = true;
+#else
     bool   auto_aim_enable_ = true;
     bool   yaw_torque_only_mode_ = false;
+#endif
     bool   integral_enable_ = false;   // 积分补偿开关（后台线程读取）
     double target_yaw_ = 0.0;
     double pitch_target_angle_ = 0.0;
