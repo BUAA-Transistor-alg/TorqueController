@@ -14,10 +14,9 @@ namespace tcs {
 // - 初始化: 控制周期 dt_control、预测步数 N、MPC 参数（辨识 + 约束 + 权重）、
 //   积分比例系数 integral_gain（默认 0.01）
 // - 每步调用 step(target_yaw, integral_enable)（只传目标位置），内部完成:
-//     1) 读取所选融合分支的关节状态、世界方向与
-//        MCU 的 chassis_imu_omega（底盘角速度，参考外推用）
+//     1) 读取编码器反馈、sp 姿态参考与 MCU 底盘角速度
 //     2) 维护延迟参考序列: 目标延迟 dt_control*N（buffer 保持最多 N 个），
-//        ref[i] = 延迟目标[i] − (chassis_yaw + (i+1)·dt·chassis_imu_omega)
+//        MCU 主导分支再减去 sp.yaw_correction，转换为连续编码器目标。
 //     3) MPC 求解第一步控制量
 //     4) 积分补偿（integral_enable=true 时）:
 //        存储上一步预测的第一步后位置，积分值 += integral_gain * (上一步预测值 −
@@ -33,6 +32,7 @@ public:
         double yaw_target_velocity = 0.0; // 预测速度 → 发送 yaw_target_velocity (rad/s)
         double yaw_torque = 0.0;          // 控制力矩 → 发送 yaw_torque (N·m)
         double delayed_target = 0.0;      // 当前参考（延迟 N 步的目标），供显示
+        double pitch_correction = 0.0;    // 同一姿态快照的 pitch 修正，供发送编码器目标
         std::vector<double> ref_sequence;   // 本次参考（目标）序列（N 个）
         std::vector<double> pred_sequence;  // 本次预测位置序列（N 个，不含当前）
     };
@@ -63,6 +63,11 @@ public:
 
     // 当前积分值（积分补偿累积量；仅在积分补偿启用时增长，禁用时被清空为 0）
     double integral() const { return integral_; }
+
+    // 将 sp 运动链的世界目标转换为连续编码器参考，修正量在预测窗口内保持不变。
+    static std::vector<double> jointReference(const std::vector<double>& world_reference,
+        const YawChassisFusion::StrictPose& pose, double chassis_rate,
+        double measured_yaw, double dt);
 
 private:
     Result solve(bool integral_enable);   // 公共求解：读融合状态 + 参考序列 + MPC + 积分补偿

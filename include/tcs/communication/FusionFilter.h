@@ -3,6 +3,8 @@
 
 #include <mutex>
 #include <chrono>
+#include <optional>
+#include <array>
 
 namespace tcs {
 
@@ -55,10 +57,19 @@ namespace tcs {
 
 class YawChassisFusion {
 public:
-    // 严格反解数据包，独立于两套融合输出。
-    // 使用当前 IMU 欧拉角（始终为 imu 传来的数据，缺失时为 0）+ pitch_angle + yaw_pos
-    // 严格反解底盘欧拉角，保证 R_imu = R_chassis·Rz(yaw_pos)·Rx(pitch_angle) 恒成立。
-    // 包内所有角度均缠绕到 (-π, π]；数据始终有效，所需数据缺失时以 0 参与计算。
+    // IMU 采样时刻的 MCU 支路参考；yaw 按角速度推算，pitch 保持最近测量值。
+    struct McuPoseAtImu {
+        std::chrono::steady_clock::time_point imu_sampled_at;
+        std::chrono::steady_clock::time_point mcu_sampled_at;
+        double yaw_pos = 0.0;
+        double pitch_angle = 0.0;
+        double chassis_yaw = 0.0;
+        double chassis_pitch = 0.0;
+        double chassis_roll = 0.0;
+    };
+
+    // 姿态数据包：保留原始 IMU，MCU 参考就绪后固定底盘并优化两个关节角。
+    // IMU 主导分支直接反解底盘；角度输出 wrap 到 (-π, π]。
     struct StrictPose {
         // ── 反解输入快照（wrap 到 (-π, π]）──
         double imu_euler_yaw = 0.0;
@@ -66,10 +77,19 @@ public:
         double imu_euler_roll = 0.0;
         double yaw_pos = 0.0;       // 反解所用的 yaw 关节位置（wrap 后）
         double pitch_angle = 0.0;   // 反解所用的 pitch 关节角（wrap 后）
-        // ── 严格反解结果（wrap 到 (-π, π]）──
+        // 底盘姿态；MCU 主导分支采用时间匹配参考，输出 wrap 到 (-π, π]。
         double chassis_yaw = 0.0;
         double chassis_pitch = 0.0;
         double chassis_roll = 0.0;
+        // MCU 主导分支在 IMU 更新时缓存；两类测量到齐后才有值。
+        std::optional<McuPoseAtImu> mcu_at_imu;
+        double yaw_correction = 0.0;   // 相对参考编码器 yaw 的修正量，rad
+        double pitch_correction = 0.0; // 相对参考编码器 pitch 的修正量，rad
+        // 预测头部姿态到原始 IMU 姿态的旋转向量，表达在预测头部坐标系。
+        std::array<double, 3> rotation_residual{};
+
+        // 与弹道输出约定一致的世界 yaw 参考，保持编码器多圈基准。
+        double worldYawReference() const;
     };
 
     struct ImuPrimaryOutput {
@@ -126,8 +146,8 @@ public:
     // 返回当前编译分支保存的原始头部 IMU 连续 yaw 测量。
     double imuYawUnwrapped() const;
 
-    // 读取严格反解数据包（线程安全；读取时基于当前状态即时计算，
-    // 始终有效，缺失数据以 0 参与，所有角度 wrap 到 (-π, π]）
+    // 读取姿态数据包；MCU 参考就绪后，复制快照并释放状态锁再求解。
+    // 初始化期间及 IMU 主导分支直接反解，缺失数据以 0 参与。
     StrictPose strictPose() const;
 
     // 重新锚定 imu_yaw_unwrapped：将其设到与 yaw_pos 夹角最近的圈内
@@ -140,6 +160,9 @@ public:
 
 private:
     static double nowSeconds();
+
+    // 固定参考底盘姿态，使用 Ceres 求解最小 SO(3) 姿态残差。
+    static StrictPose solveJointPose(const StrictPose& pose, const McuPoseAtImu& reference);
 
     // 解卷绕：将 angle（卷绕到 ~(-π,π]）延展为与 prev 连续的绝对值
     static double unwrapTo(double angle, double prev, double& corr);
@@ -183,6 +206,8 @@ private:
 
     struct McuPrimaryState {
         McuPrimaryOutput out_;                 // 本分支最近发布的输出，包含重建的 world_yaw
+        std::optional<McuPoseAtImu> mcu_at_imu_;
+        std::chrono::steady_clock::time_point last_mcu_sampled_at_;
         double yaw_pos_ = 0.0;                  // 相对底盘的 yaw 关节角度，rad，多圈连续
         double yaw_rate_ = 0.0;                 // 相对底盘的 yaw 关节角速度，rad/s
         double yaw_omega_last_ = 0.0;           // 最近 MCU 编码器角速度，rad/s

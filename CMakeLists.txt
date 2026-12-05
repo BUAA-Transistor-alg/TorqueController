@@ -67,7 +67,8 @@ add_library(tcs::communication ALIAS tcs_communication)
 set_target_properties(tcs_communication PROPERTIES OUTPUT_NAME tcs_communication)
 target_include_directories(tcs_communication PUBLIC ${TCS_INCLUDE_DIR})
 target_compile_features(tcs_communication PUBLIC cxx_std_17)
-target_link_libraries(tcs_communication PUBLIC ${TCS_UDEV_LIBRARY})
+target_link_libraries(tcs_communication PUBLIC ${TCS_UDEV_LIBRARY} ${CERES_LIBRARIES})
+target_include_directories(tcs_communication PUBLIC ${CERES_INCLUDE_DIRS})
 
 # ============================================================================
 # MPC（求解器 / yaw MPC / MCU 控制封装）

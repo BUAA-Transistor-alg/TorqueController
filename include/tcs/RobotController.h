@@ -59,16 +59,25 @@ public:
     using FusedData = YawChassisFusion::ImuPrimaryOutput;
 #endif
 
-    // 严格反解数据包（独立输出，非 FusedData 子包）：
-    // 所有角度 wrap 到 (-π, π]；始终有效，缺失数据以 0 参与；
-    // 保证 R_imu = R_chassis·Rz(yaw_pos)·Rx(pitch_angle) 恒成立
+    // 姿态数据包：MCU 参考就绪后输出固定底盘与 Ceres 修正关节角。
+    // 原始 IMU 与剩余姿态残差单独保留，角度输出 wrap 到 (-π, π]。
     struct StrictPose {
         double imu_euler_yaw = 0.0, imu_euler_pitch = 0.0, imu_euler_roll = 0.0;
-        double yaw_pos = 0.0;       // 反解所用的 yaw_pos（wrap 后）
-        double pitch_angle = 0.0;   // 反解所用的 pitch_angle（wrap 后）
-        double chassis_yaw = 0.0;   // 严格反解结果（wrap 后）
+        double yaw_pos = 0.0;       // MCU 参考就绪后为修正关节角，wrap 后输出
+        double pitch_angle = 0.0;   // MCU 参考就绪后为修正关节角，wrap 后输出
+        double chassis_yaw = 0.0;   // 底盘姿态，wrap 后输出
         double chassis_pitch = 0.0;
         double chassis_roll = 0.0;
+        // 与原始头部 IMU 采样时刻对应的 MCU 支路姿态和关节角。
+        std::optional<YawChassisFusion::McuPoseAtImu> mcu_at_imu;
+        double yaw_correction = 0.0;
+        double pitch_correction = 0.0;
+        std::array<double, 3> rotation_residual{};
+
+        double worldYawReference() const {
+            if (!mcu_at_imu) throw std::logic_error("世界 yaw 参考需要有效 MCU 姿态快照");
+            return mcu_at_imu->yaw_pos + yaw_correction + chassis_yaw;
+        }
     };
 
     // MPC 状态

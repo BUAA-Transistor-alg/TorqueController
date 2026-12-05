@@ -1,6 +1,8 @@
 #include "tcs/mpc/yaw_mpc_controller.h"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace tcs {
 
@@ -37,7 +39,27 @@ YawMpcController::Result YawMpcController::step(const std::vector<double>& targe
     return solve(integral_enable);
 }
 
-// 公共求解：读融合状态 + 构造参考序列 + MPC 求解（不发送）
+std::vector<double> YawMpcController::jointReference(
+    const std::vector<double>& world_reference, const YawChassisFusion::StrictPose& pose,
+    double chassis_rate, double measured_yaw, double dt) {
+    if (!pose.mcu_at_imu || !std::isfinite(chassis_rate) || !std::isfinite(measured_yaw) ||
+        !std::isfinite(dt) || dt <= 0 || !std::isfinite(pose.chassis_yaw) ||
+        !std::isfinite(pose.yaw_correction))
+        throw std::invalid_argument("编码器参考转换需要有效姿态、角速度和控制周期");
+    std::vector<double> reference;
+    reference.reserve(world_reference.size());
+    double previous = measured_yaw;
+    for (std::size_t i = 0; i < world_reference.size(); ++i) {
+        if (!std::isfinite(world_reference[i])) throw std::invalid_argument("世界参考角必须有限");
+        const double encoder_target = world_reference[i] - pose.chassis_yaw -
+            (i + 1) * dt * chassis_rate - pose.yaw_correction;
+        previous += std::remainder(encoder_target - previous, 2 * M_PI);
+        reference.push_back(previous);
+    }
+    return reference;
+}
+
+// 公共求解：读取姿态参考与编码器反馈，构造参考序列并求解 MPC。
 YawMpcController::Result YawMpcController::solve(bool integral_enable) {
     Result r;
     if (!comm_) return r;
@@ -48,7 +70,10 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
 
     // MCU 主导分支使用同一报文发布的底盘角速度。
 #if IS_INFANTRY_2
+    const auto pose = comm_->getStrictPose();
+    if (!pose.mcu_at_imu) return r;
     const double chassis_imu_omega = fused.chassis_imu_omega;
+    r.pitch_correction = pose.pitch_correction;
 #else
     double chassis_imu_omega = 0.0;
     {
@@ -59,9 +84,7 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
 
     const double theta = fused.yaw_pos;
     const double omega = fused.yaw_rate;
-#if IS_INFANTRY_2
-    const double chassis_yaw = fused.chassis_yaw;
-#else
+#if !IS_INFANTRY_2
     const double chassis_yaw = fused.imu_yaw_unwrapped - theta;
 #endif
 
@@ -69,11 +92,16 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
 
     // ---- 2. 世界目标转换为关节参考序列 ----
     std::vector<double> ref;
+#if IS_INFANTRY_2
+    ref = jointReference(std::vector<double>(target_buf_.begin(), target_buf_.end()),
+                         pose, chassis_imu_omega, theta, dt_);
+#else
     ref.reserve(N_);
     for (size_t i = 0; i < target_buf_.size(); ++i) {
         ref.push_back(target_buf_[i] -
                       (chassis_yaw + (i + 1) * dt_ * chassis_imu_omega));
     }
+#endif
     while (ref.size() < static_cast<size_t>(N_)) ref.push_back(ref.back());
 
     // ---- 3. MPC 求解（返回发送所需值 + 参考/预测序列，不发送）----

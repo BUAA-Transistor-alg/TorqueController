@@ -71,6 +71,10 @@ RobotController::State RobotController::getState() {
     st.strict.chassis_yaw      = sp.chassis_yaw;
     st.strict.chassis_pitch    = sp.chassis_pitch;
     st.strict.chassis_roll     = sp.chassis_roll;
+    st.strict.mcu_at_imu        = sp.mcu_at_imu;
+    st.strict.yaw_correction    = sp.yaw_correction;
+    st.strict.pitch_correction  = sp.pitch_correction;
+    st.strict.rotation_residual = sp.rotation_residual;
 
     // ── MPC 状态（含参考/预测序列与积分值）──
     auto m = mcu_mpc_.state();

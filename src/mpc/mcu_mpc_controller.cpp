@@ -47,13 +47,14 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
                            std::optional<std::uint64_t> plan_id) {
     if (frame_id.has_value() != plan_id.has_value())
         throw std::invalid_argument("McuMpcController::set: frame_id 和 plan_id 必须同时提供或同时省略");
-    // 使用所选融合分支的头部世界方向，选择最近的目标等效圈数。
+    // 使用姿态参考选择目标等效圈数，保持编码器多圈基准。
     double world_yaw = 0.0;
     if (comm_) {
-        auto fused = comm_->getFused();
 #if IS_INFANTRY_2
-        if (fused.valid) world_yaw = fused.world_yaw;
+        const auto pose = comm_->getStrictPose();
+        if (pose.mcu_at_imu) world_yaw = pose.worldYawReference();
 #else
+        auto fused = comm_->getFused();
         if (fused.valid) world_yaw = fused.imu_yaw_unwrapped;
 #endif
     }
@@ -92,10 +93,11 @@ void McuMpcController::set(bool auto_aim_enable, bool yaw_torque_only_mode,
         throw std::length_error("McuMpcController::set: yaw 序列长度超过参考下标范围");
     double world_yaw = 0.0;
     if (comm_) {
-        auto fused = comm_->getFused();
 #if IS_INFANTRY_2
-        if (fused.valid) world_yaw = fused.world_yaw;
+        const auto pose = comm_->getStrictPose();
+        if (pose.mcu_at_imu) world_yaw = pose.worldYawReference();
 #else
+        auto fused = comm_->getFused();
         if (fused.valid) world_yaw = fused.imu_yaw_unwrapped;
 #endif
     }
@@ -196,7 +198,7 @@ void McuMpcController::loop() {
         mcu::SendPacket pkt;
         pkt.auto_aim_enable    = aa ? 1 : 0;
         pkt.fire               = fire ? 1 : 0;
-        pkt.pitch_target_angle = static_cast<float>(pitch);
+        pkt.pitch_target_angle = static_cast<float>(pitch - res.pitch_correction);
         pkt.yaw_torque_only_mode = mode ? 1 : 0;
         pkt.yaw_target_angle   = res.yaw_target_angle;
         pkt.yaw_target_velocity = static_cast<float>(res.yaw_target_velocity);

@@ -1,5 +1,9 @@
 #include "tcs/communication/FusionFilter.h"
 
+#include <ceres/ceres.h>
+#include <ceres/rotation.h>
+#include <Eigen/Geometry>
+
 #include <cmath>
 #include <chrono>
 #include <algorithm>
@@ -8,6 +12,33 @@
 namespace tcs {
 
 namespace {
+
+Eigen::Quaterniond rotation(double yaw, double pitch, double roll) {
+    return Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()) *
+           Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitY());
+}
+
+struct JointPoseResidual {
+    Eigen::Quaterniond target;
+    double yaw;
+    double pitch;
+
+    template <typename T>
+    bool operator()(const T* correction, T* residual) const {
+        const T half_yaw = (T(yaw) + correction[0]) / T(2);
+        const T half_pitch = (T(pitch) + correction[1]) / T(2);
+        const T cy = cos(half_yaw), sy = sin(half_yaw);
+        const T cp = cos(half_pitch), sp = sin(half_pitch);
+        // Rz(yaw) Rx(pitch) 的逆四元数，Ceres 使用 wxyz 顺序。
+        const T inverse_prediction[4] = {cy * cp, -cy * sp, -sy * sp, -sy * cp};
+        const T observed[4] = {T(target.w()), T(target.x()), T(target.y()), T(target.z())};
+        T difference[4];
+        ceres::QuaternionProduct(inverse_prediction, observed, difference);
+        ceres::QuaternionToAngleAxis(difference, residual);
+        return true;
+    }
+};
 
 // ============================================================================
 // 3x3 旋转矩阵工具（ZXY 约定: R = Rz(yaw)·Rx(pitch)·Ry(roll)，与
@@ -127,17 +158,18 @@ double YawChassisFusion::imuYawUnwrapped() const {
 #endif
 }
 
-// 严格反解数据包：读取时即时计算。所有角度 wrap 到 (-π, π]；
-// 所需数据缺失时内部状态为 0，以 0 参与计算（始终有效）；
-// imu 欧拉角恒为 imu 传来的数据（last_euler_* 由 onImu 缓存）。
+// 同一把锁内读取 IMU 与时间匹配参考，完成快照后执行关节角求解。
 YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
-    std::lock_guard<std::mutex> lock(mtx_);
+    std::unique_lock<std::mutex> lock(mtx_);
 #if IS_INFANTRY_2
     const auto& state = mcu_primary_;
 #else
     const auto& state = imu_primary_;
 #endif
     StrictPose sp;
+#if IS_INFANTRY_2
+    sp.mcu_at_imu = state.mcu_at_imu_;
+#endif
 
     // ── 反解输入（wrap 到 (-π, π]）──
     double yi = std::remainder(state.last_euler_yaw_, 2.0 * M_PI);
@@ -153,6 +185,13 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
     sp.yaw_pos = yp;
     sp.pitch_angle = pa;
 
+#if IS_INFANTRY_2
+    if (sp.mcu_at_imu) {
+        lock.unlock();
+        return solveJointPose(sp, *sp.mcu_at_imu);
+    }
+#endif
+
     // ── 严格反解（wrap 不影响 sin/cos，结果等价）──
     Mat3 R_head = eulerZXY(yi, pi, ri);
     Mat3 R_chain = mul(rotZ(yp), rotX(pa));
@@ -163,6 +202,52 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
     sp.chassis_pitch = std::remainder(cp_, 2.0 * M_PI);
     sp.chassis_roll  = std::remainder(cr, 2.0 * M_PI);
     return sp;
+}
+
+double YawChassisFusion::StrictPose::worldYawReference() const {
+    if (!mcu_at_imu) throw std::logic_error("世界 yaw 参考需要有效 MCU 姿态快照");
+    return mcu_at_imu->yaw_pos + yaw_correction + chassis_yaw;
+}
+
+YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
+    const StrictPose& pose, const McuPoseAtImu& reference) {
+    const auto base = rotation(reference.chassis_yaw, reference.chassis_pitch, reference.chassis_roll);
+    const auto head = rotation(pose.imu_euler_yaw, pose.imu_euler_pitch, pose.imu_euler_roll);
+    const double yaw = std::remainder(reference.yaw_pos, 2 * M_PI);
+    const double pitch = std::remainder(reference.pitch_angle, 2 * M_PI);
+    const JointPoseResidual residual{(base.conjugate() * head).normalized(), yaw, pitch};
+    double correction[2] = {0, 0};
+    ceres::Problem problem;
+    problem.AddResidualBlock(
+        new ceres::AutoDiffCostFunction<JointPoseResidual, 3, 2>(new JointPoseResidual(residual)),
+        nullptr, correction);
+    // 将关节修正限制在编码器最近的一圈，保留 IMU 的逐帧高频变化。
+    for (int axis = 0; axis < 2; ++axis) {
+        problem.SetParameterLowerBound(correction, axis, -M_PI);
+        problem.SetParameterUpperBound(correction, axis, M_PI);
+    }
+    ceres::Solver::Options options;
+    options.max_num_iterations = 30;
+    options.linear_solver_type = ceres::DENSE_QR;
+    options.function_tolerance = 1e-12;
+    options.gradient_tolerance = 1e-12;
+    options.parameter_tolerance = 1e-12;
+    options.num_threads = 1;
+    ceres::Solver::Summary summary;
+    ceres::Solve(options, &problem, &summary);
+    if (!summary.IsSolutionUsable())
+        throw std::runtime_error("Ceres 关节姿态求解失败: " + summary.BriefReport());
+
+    StrictPose result = pose;
+    result.yaw_correction = correction[0];
+    result.pitch_correction = correction[1];
+    result.yaw_pos = std::remainder(yaw + correction[0], 2 * M_PI);
+    result.pitch_angle = std::remainder(pitch + correction[1], 2 * M_PI);
+    result.chassis_yaw = std::remainder(reference.chassis_yaw, 2 * M_PI);
+    result.chassis_pitch = std::remainder(reference.chassis_pitch, 2 * M_PI);
+    result.chassis_roll = std::remainder(reference.chassis_roll, 2 * M_PI);
+    residual(correction, result.rotation_residual.data());
+    return result;
 }
 
 // 重新锚定 imu_yaw_unwrapped 到与 yaw_pos 夹角最近的圈内（|差| ≤ π）。
@@ -318,7 +403,7 @@ void YawChassisFusion::onMcu(double yaw_angle, double yaw_omega, double pitch_an
 }
 
 // ============================================================================
-// 低频路径（每个 IMU 包，~0.5Hz，本地时钟积分）
+// 每个 IMU 包更新姿态修正，低通截止频率为 0.5Hz。
 // ============================================================================
 void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_roll,
                              double gx, double gy, double gz,
@@ -368,6 +453,11 @@ void YawChassisFusion::onImu(double euler_yaw, double euler_pitch, double euler_
         state.chassis_pitch_ += alpha * std::remainder(pitch_c - state.chassis_pitch_, 2.0 * M_PI);
         state.chassis_roll_ += alpha * std::remainder(roll_c - state.chassis_roll_, 2.0 * M_PI);
     }
+
+    // 将 IMU 输入与同一时刻的 MCU 姿态参考一起缓存，后续 MCU 更新保持该快照。
+    state.mcu_at_imu_ = McuPoseAtImu{
+        sampled_at, state.last_mcu_sampled_at_, joint_yaw, state.pitch_joint_,
+        base_yaw + state.bias_, state.chassis_pitch_, state.chassis_roll_};
 }
 
 // ============================================================================
@@ -391,6 +481,7 @@ void YawChassisFusion::onMcuOnTime(double yaw_angle, double yaw_omega, double pi
     }
     state.have_yaw_angle_ = true;
     state.last_mcu_t_ = now;
+    state.last_mcu_sampled_at_ = sampled_at;
     state.pitch_joint_ = pitch_angle;
     state.chassis_imu_omega_ = chassis_imu_omega;
     state.yaw_angle_last_ = yaw_angle;
