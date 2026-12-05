@@ -74,6 +74,7 @@ RobotController::State RobotController::getState() {
     st.strict.mcu_at_imu        = sp.mcu_at_imu;
     st.strict.yaw_correction    = sp.yaw_correction;
     st.strict.pitch_correction  = sp.pitch_correction;
+    st.strict.base_correction   = sp.base_correction;
     st.strict.rotation_residual = sp.rotation_residual;
 
     // ── MPC 状态（含参考/预测序列与积分值）──

@@ -68,7 +68,7 @@ public:
         double chassis_roll = 0.0;
     };
 
-    // 姿态数据包：保留原始 IMU，MCU 参考就绪后固定底盘并优化两个关节角。
+    // 姿态数据包：按底盘置信尺度求解最小修正，通过构造保证头部姿态闭合。
     // IMU 主导分支直接反解底盘；角度输出 wrap 到 (-π, π]。
     struct StrictPose {
         // ── 反解输入快照（wrap 到 (-π, π]）──
@@ -77,7 +77,7 @@ public:
         double imu_euler_roll = 0.0;
         double yaw_pos = 0.0;       // 反解所用的 yaw 关节位置（wrap 后）
         double pitch_angle = 0.0;   // 反解所用的 pitch 关节角（wrap 后）
-        // 底盘姿态；MCU 主导分支采用时间匹配参考，输出 wrap 到 (-π, π]。
+        // 底盘姿态；MCU 主导分支输出联合优化结果，角度 wrap 到 (-π, π]。
         double chassis_yaw = 0.0;
         double chassis_pitch = 0.0;
         double chassis_roll = 0.0;
@@ -85,6 +85,8 @@ public:
         std::optional<McuPoseAtImu> mcu_at_imu;
         double yaw_correction = 0.0;   // 相对参考编码器 yaw 的修正量，rad
         double pitch_correction = 0.0; // 相对参考编码器 pitch 的修正量，rad
+        // 相对 MCU 底盘参考的右乘旋转向量，表达在参考底盘坐标系，单位 rad。
+        std::array<double, 3> base_correction{};
         // 预测头部姿态到原始 IMU 姿态的旋转向量，表达在预测头部坐标系。
         std::array<double, 3> rotation_residual{};
 
@@ -161,7 +163,7 @@ public:
 private:
     static double nowSeconds();
 
-    // 固定参考底盘姿态，使用 Ceres 求解最小 SO(3) 姿态残差。
+    // 使用 Ceres 最小化加权底盘修正，关节角从编码器附近求解并严格闭合姿态链。
     static StrictPose solveJointPose(const StrictPose& pose, const McuPoseAtImu& reference);
 
     // 解卷绕：将 angle（卷绕到 ~(-π,π]）延展为与 prev 连续的绝对值

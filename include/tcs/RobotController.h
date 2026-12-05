@@ -59,8 +59,8 @@ public:
     using FusedData = YawChassisFusion::ImuPrimaryOutput;
 #endif
 
-    // 姿态数据包：MCU 参考就绪后输出固定底盘与 Ceres 修正关节角。
-    // 原始 IMU 与剩余姿态残差单独保留，角度输出 wrap 到 (-π, π]。
+    // 姿态数据包：MCU 参考就绪后输出 Ceres 联合优化的底盘姿态与关节角。
+    // 原始 IMU 保持完整，底盘与关节角满足姿态链闭合，角度 wrap 到 (-π, π]。
     struct StrictPose {
         double imu_euler_yaw = 0.0, imu_euler_pitch = 0.0, imu_euler_roll = 0.0;
         double yaw_pos = 0.0;       // MCU 参考就绪后为修正关节角，wrap 后输出
@@ -72,6 +72,7 @@ public:
         std::optional<YawChassisFusion::McuPoseAtImu> mcu_at_imu;
         double yaw_correction = 0.0;
         double pitch_correction = 0.0;
+        std::array<double, 3> base_correction{};
         std::array<double, 3> rotation_residual{};
 
         double worldYawReference() const {

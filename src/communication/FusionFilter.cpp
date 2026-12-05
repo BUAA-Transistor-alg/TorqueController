@@ -13,6 +13,12 @@ namespace tcs {
 
 namespace {
 
+// 底盘参考局部 x/y/z 旋转的有效置信尺度，单位 rad；越小越信任该方向。
+// 头部姿态通过构造严格闭合，关节等效角选择编码器附近的一圈。
+constexpr double kDegreesToRadians = M_PI / 180.0;
+constexpr std::array<double, 3> kBasePoseSigma = {
+    0.30 * kDegreesToRadians, 0.30 * kDegreesToRadians, 0.20 * kDegreesToRadians};
+
 Eigen::Quaterniond rotation(double yaw, double pitch, double roll) {
     return Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
            Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()) *
@@ -34,8 +40,10 @@ struct JointPoseResidual {
         const T inverse_prediction[4] = {cy * cp, -cy * sp, -sy * sp, -sy * cp};
         const T observed[4] = {T(target.w()), T(target.x()), T(target.y()), T(target.z())};
         T difference[4];
-        ceres::QuaternionProduct(inverse_prediction, observed, difference);
+        // R_base = R_head R_chain^T，残差为参考底盘坐标系中的底盘修正。
+        ceres::QuaternionProduct(observed, inverse_prediction, difference);
         ceres::QuaternionToAngleAxis(difference, residual);
+        for (int axis = 0; axis < 3; ++axis) residual[axis] /= T(kBasePoseSigma[axis]);
         return true;
     }
 };
@@ -221,7 +229,7 @@ YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
     problem.AddResidualBlock(
         new ceres::AutoDiffCostFunction<JointPoseResidual, 3, 2>(new JointPoseResidual(residual)),
         nullptr, correction);
-    // 将关节修正限制在编码器最近的一圈，保留 IMU 的逐帧高频变化。
+    // 从编码器出发最小化底盘修正，并将等效关节解限制在最近的一圈。
     for (int axis = 0; axis < 2; ++axis) {
         problem.SetParameterLowerBound(correction, axis, -M_PI);
         problem.SetParameterUpperBound(correction, axis, M_PI);
@@ -229,9 +237,9 @@ YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
     ceres::Solver::Options options;
     options.max_num_iterations = 30;
     options.linear_solver_type = ceres::DENSE_QR;
-    options.function_tolerance = 1e-12;
+    options.function_tolerance = 0;
     options.gradient_tolerance = 1e-12;
-    options.parameter_tolerance = 1e-12;
+    options.parameter_tolerance = 1e-14;
     options.num_threads = 1;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
@@ -239,14 +247,26 @@ YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
         throw std::runtime_error("Ceres 关节姿态求解失败: " + summary.BriefReport());
 
     StrictPose result = pose;
-    result.yaw_correction = correction[0];
-    result.pitch_correction = correction[1];
-    result.yaw_pos = std::remainder(yaw + correction[0], 2 * M_PI);
-    result.pitch_angle = std::remainder(pitch + correction[1], 2 * M_PI);
-    result.chassis_yaw = std::remainder(reference.chassis_yaw, 2 * M_PI);
-    result.chassis_pitch = std::remainder(reference.chassis_pitch, 2 * M_PI);
-    result.chassis_roll = std::remainder(reference.chassis_roll, 2 * M_PI);
-    residual(correction, result.rotation_residual.data());
+    result.yaw_correction = std::remainder(correction[0], 2 * M_PI);
+    result.pitch_correction = std::remainder(correction[1], 2 * M_PI);
+    result.yaw_pos = std::remainder(yaw + result.yaw_correction, 2 * M_PI);
+    result.pitch_angle = std::remainder(pitch + result.pitch_correction, 2 * M_PI);
+    const auto chain = rotation(result.yaw_pos, result.pitch_angle, 0);
+    const Eigen::Quaterniond adjusted_base_quaternion = (head * chain.conjugate()).normalized();
+    const Eigen::Matrix3d adjusted_base = adjusted_base_quaternion.toRotationMatrix();
+    Mat3 adjusted;
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column) adjusted.m[row][column] = adjusted_base(row, column);
+    matToEulerZXY(adjusted, result.chassis_yaw, result.chassis_pitch, result.chassis_roll);
+    double weighted_residual[3];
+    residual(correction, weighted_residual);
+    for (int axis = 0; axis < 3; ++axis)
+        result.base_correction[axis] = weighted_residual[axis] * kBasePoseSigma[axis];
+    const Eigen::Quaterniond closure_error =
+        ((adjusted_base_quaternion * chain).conjugate() * head).normalized();
+    const double closure_quaternion[4] = {
+        closure_error.w(), closure_error.x(), closure_error.y(), closure_error.z()};
+    ceres::QuaternionToAngleAxis(closure_quaternion, result.rotation_residual.data());
     return result;
 }
 
