@@ -46,7 +46,7 @@ struct Snapshot {
     imu::ReceivePacket imu{};
     mcu::ReceivePacket raw_mcu{};
     mcu::ReceivePacket mcu{};
-    YawChassisFusion::Output fused{};
+    YawChassisFusion::McuPrimaryOutput fused{};
     YawChassisFusion::StrictPose strict{};
     Clock::time_point imu_time{}, mcu_time{};
     uint64_t imu_count = 0, mcu_count = 0;
@@ -68,7 +68,7 @@ public:
               state_.raw_mcu = packet;
               state_.mcu = preprocessor_.processReceive(packet);
               const auto& p = state_.mcu;
-              fusion_.onMcu(p.yaw_angle, p.yaw_omega, p.pitch_angle,
+              fusion_.onMcuOnTime(p.yaw_angle, p.yaw_omega, p.pitch_angle,
                             p.chassis_imu_yaw, p.chassis_imu_omega);
               state_.mcu_time = Clock::now();
               ++state_.mcu_count;
@@ -93,7 +93,7 @@ public:
     Snapshot snapshot() {
         std::lock_guard<std::mutex> lock(mutex_);
         auto result = state_;
-        result.fused = fusion_.output();
+        result.fused = fusion_.mcuPrimaryOutput();
         result.strict = fusion_.strictPose();
         return result;
     }
@@ -125,11 +125,9 @@ public:
         imu.dt_one_tenth_ms = 160;
         // 根据编译配置生成传感器坐标系数据，再通过实际安装补偿路径。
         auto sensor = imu;
-#if IS_INFANTRY_2
         sensor.gx = -sensor.gx;
         sensor.gz = -sensor.gz;
         sensor.euler_roll -= pi;
-#endif
         imu = tcs::compensateImuMount(sensor);
         auto& raw = state_.raw_mcu;
         const auto params = McuDataPreprocessor::defaultParams();
@@ -141,12 +139,12 @@ public:
         state_.mcu = preprocessor_.processReceive(raw);
         fusion_.onImu(imu.euler_yaw, imu.euler_pitch, imu.euler_roll, imu.gx, imu.gy, imu.gz);
         const auto& mcu = state_.mcu;
-        fusion_.onMcu(mcu.yaw_angle, mcu.yaw_omega, mcu.pitch_angle,
+        fusion_.onMcuOnTime(mcu.yaw_angle, mcu.yaw_omega, mcu.pitch_angle,
                       mcu.chassis_imu_yaw, mcu.chassis_imu_omega);
         state_.imu_time = state_.mcu_time = now;
         ++state_.imu_count;
         ++state_.mcu_count;
-        state_.fused = fusion_.output();
+        state_.fused = fusion_.mcuPrimaryOutput();
         state_.strict = fusion_.strictPose();
         return state_;
     }
@@ -409,11 +407,7 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
     line("Drag: orbit | Wheel: zoom | R: reset view");
     line("F: fused | S: strict | Esc: exit");
     line("Schematic dimensions; world position fixed");
-#if IS_INFANTRY_2
     line("IMU mount: Y 180 deg compensation ON");
-#else
-    line("IMU mount: standard installation");
-#endif
     glDisable(GL_BLEND);
 }
 

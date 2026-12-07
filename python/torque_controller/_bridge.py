@@ -14,7 +14,7 @@
 
 import ctypes
 import os
-from ctypes import Structure, c_uint8, c_float, c_double, c_uint32, c_bool, c_int
+from ctypes import Structure, c_uint8, c_float, c_double, c_uint32, c_bool, c_int, c_int64
 
 _LIB_ENVS = ("TCS_LIB", "TORQUE_CONTROLLER_LIB")
 _LIB_NAME = "libtcs_robot_comm_c.so"
@@ -184,7 +184,26 @@ class TcsMpcStepResult(Structure):
         ("omega",  c_double),   # 第一步预测速度 (rad/s)
     ]
 
+class TcsTwoInertiaParams(Structure):
+    """双惯量辨识参数、输入延迟和跟踪代价。"""
+    _fields_ = [(name, c_double) for name in (
+        "motor_inertia", "head_inertia", "stiffness", "damping",
+        "motor_viscous", "head_viscous", "motor_coulomb", "head_coulomb",
+        "constant_torque", "input_delay", "initial_gyro_bias",
+        "velocity_weight", "relative_velocity_weight", "twist_weight", "observation_timeout")]
+
+    @classmethod
+    def defaults(cls):
+        return _lib.tcs_two_inertia_default_params()
+
+
+class TcsMpcState(Structure):
+    _fields_ = [("motion", c_double * 4), ("disturbance", c_double),
+                ("chassis_acceleration", c_double), ("time_ns", c_int64)]
+
+
 # ── 函数签名 ──
+_lib.tcs_two_inertia_default_params.restype = TcsTwoInertiaParams
 _lib.tcs_robot_comm_create.restype             = ctypes.c_void_p
 _lib.tcs_robot_comm_destroy.argtypes           = [ctypes.c_void_p]
 _lib.tcs_robot_comm_get_latest_data.argtypes   = [ctypes.c_void_p]
@@ -203,11 +222,11 @@ _lib.tcs_yaw_mpc_create.argtypes = [
     ctypes.c_void_p,                       # TcsRobotCommHandle*
     c_double,                              # dt_control
     c_int,                                 # N
-    c_double, c_double, c_double, c_double,   # J, tau_c, b, tau_d
     c_double, c_double,                    # max_torque, max_torque_rate
     c_double, c_double, c_double,          # Q, R, Rd
     c_int,                                 # max_iter
     c_double,                              # smooth_eps（位置误差平滑绝对值常数 a）
+    ctypes.POINTER(TcsTwoInertiaParams),
 ]
 _lib.tcs_yaw_mpc_create.restype = ctypes.c_void_p
 _lib.tcs_yaw_mpc_destroy.argtypes = [ctypes.c_void_p]
@@ -228,19 +247,18 @@ _lib.tcs_mcu_mpc_get_state.restype = TcsMcuMpcState
 
 _lib.tcs_mpc_controller_create.argtypes = [
     c_double,                              # dt_control
-    c_double,                              # dt_sim
-    c_double, c_double, c_double, c_double,   # J, tau_c, b, tau_d
     c_double, c_double,                    # max_torque, max_torque_rate
     c_int,                                 # N
     c_double, c_double, c_double,          # Q, R, Rd
     c_int,                                 # max_iter
     c_double,                              # smooth_eps（位置误差平滑绝对值常数 a）
+    ctypes.POINTER(TcsTwoInertiaParams),
 ]
 _lib.tcs_mpc_controller_create.restype = ctypes.c_void_p
 _lib.tcs_mpc_controller_destroy.argtypes = [ctypes.c_void_p]
 _lib.tcs_mpc_controller_step.argtypes = [
     ctypes.c_void_p,                       # handle
-    c_double, c_double,                    # theta, omega
+    ctypes.POINTER(TcsMpcState),
     ctypes.POINTER(c_double), c_int,       # theta_ref, ref_len
 ]
 _lib.tcs_mpc_controller_step.restype = TcsMpcStepResult
@@ -253,21 +271,21 @@ _lib.tcs_mpc_controller_get_last_pred.argtypes = [
 ]
 _lib.tcs_mpc_controller_get_last_pred.restype = c_int
 _lib.tcs_mpc_controller_reset.argtypes = [ctypes.c_void_p]
+_lib.tcs_mpc_controller_command_sent.argtypes = [ctypes.c_void_p, c_double, c_int64]
 
 
 class TcsYawMpcController:
     """yaw MPC 求解器（C++ 实现：tcs::YawMpcController；返回发送值，不发送）"""
 
     def __init__(self, comm_handle, dt_control, N,
-                 J, tau_c, b, tau_d=0.0,
-                 max_torque=1.0, max_torque_rate=10.0,
-                 Q=5.0, R=0.01, Rd=0.1, max_iter=30,
-                 smooth_eps=1e-6):
+                 max_torque=1.0, max_torque_rate=40.0,
+                 Q=5.0, R=0.05, Rd=0.1, max_iter=30,
+                 smooth_eps=1e-4, parameters=None):
+        self.parameters = parameters if parameters is not None else TcsTwoInertiaParams.defaults()
         self._handle = _lib.tcs_yaw_mpc_create(
             comm_handle, float(dt_control), int(N),
-            J, tau_c, b, tau_d,
             max_torque, max_torque_rate,
-            Q, R, Rd, int(max_iter), float(smooth_eps),
+            Q, R, Rd, int(max_iter), float(smooth_eps), ctypes.byref(self.parameters),
         )
         if not self._handle:
             raise RuntimeError("tcs_yaw_mpc_create() returned NULL")
@@ -286,24 +304,23 @@ class TcsMcuMpcController:
     """实车 MCU 控制封装（C++: tcs::McuMpcController；设置维护 + 后台 100Hz 发送线程）"""
 
     def __init__(self, comm_handle, dt_control, N,
-                 J, tau_c, b, tau_d=0.0,
-                 max_torque=1.0, max_torque_rate=10.0,
-                 Q=5.0, R=0.01, Rd=0.1, max_iter=30,
-                 smooth_eps=1e-6):
+                 max_torque=1.0, max_torque_rate=40.0,
+                 Q=5.0, R=0.05, Rd=0.1, max_iter=30,
+                 smooth_eps=1e-4, parameters=None):
+        self.parameters = parameters if parameters is not None else TcsTwoInertiaParams.defaults()
         self._handle = _lib.tcs_mcu_mpc_create(
             comm_handle, float(dt_control), int(N),
-            J, tau_c, b, tau_d,
             max_torque, max_torque_rate,
-            Q, R, Rd, int(max_iter), float(smooth_eps),
+            Q, R, Rd, int(max_iter), float(smooth_eps), ctypes.byref(self.parameters),
         )
         if not self._handle:
             raise RuntimeError("tcs_mcu_mpc_create() returned NULL")
 
-    def set(self, auto_aim_enable=1, yaw_torque_only_mode=0, target_yaw=0.0,
+    def set(self, auto_aim_enable=1, yaw_torque_only_mode=1, target_yaw=0.0,
             pitch_target_angle=0.0, fire=0):
         """设置发送参数 + mpc 目标（顺序：auto_aim_enable, yaw_torque_only_mode,
         target_yaw, pitch_target_angle, fire）。target_yaw 由 C++ 自动转换到与
-        imu_yaw_unwrapped 同一圈内；后台线程固定 100Hz 求解并发送给 MCU。"""
+        strict.worldYawReference() 接近的等效角；后台线程固定 100Hz 求解并发送给 MCU。"""
         _lib.tcs_mcu_mpc_step(self._handle,
                               int(auto_aim_enable), int(yaw_torque_only_mode),
                               float(target_yaw), float(pitch_target_angle), int(fire))
@@ -319,38 +336,32 @@ class TcsMcuMpcController:
 
 
 class TcsMPCController:
-    """MPCController（C++ 侧 tcs::MPCController；纯求解器，不依赖通信）的 Python 封装。
+    """双惯量纯求解器；显式输入四维机械状态与时间，并回传实际施加的力矩。"""
 
-    模型: J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d（λ=100，dt_sim 通常等于 dt_control）。
-    目标函数: 位置跟踪误差用平滑绝对值 sqrt(err²+a)（smooth_eps 参数，很小的正数），
-    控制量（R）与力矩变化率（Rd）惩罚保持均方误差。
-    每步调用 step(theta, omega, theta_ref)：theta/omega 为当前状态，
-    theta_ref 为未来 N 个控制周期的参考（目标）序列（长度 ≥ N），返回第一步
-    控制力矩与第一步预测状态。求解不发送任何数据，适合 Python 端仿真闭环。
-    """
-
-    def __init__(self, dt_control, dt_sim=None,
-                 J=0.024986, tau_c=0.122514, b=0.025648, tau_d=0.0,
+    def __init__(self, dt_control,
                  max_torque=1.0, max_torque_rate=40.0,
-                 N=20, Q=5.0, R=0.01, Rd=0.1, max_iter=30,
-                 smooth_eps=1e-6):
-        if dt_sim is None:
-            dt_sim = dt_control
+                 N=20, Q=5.0, R=0.05, Rd=0.1, max_iter=30,
+                 smooth_eps=1e-4, parameters=None):
+        self.parameters = parameters if parameters is not None else TcsTwoInertiaParams.defaults()
         self._handle = _lib.tcs_mpc_controller_create(
-            float(dt_control), float(dt_sim),
-            J, tau_c, b, tau_d,
+            float(dt_control),
             max_torque, max_torque_rate,
-            int(N), Q, R, Rd, int(max_iter), float(smooth_eps),
+            int(N), Q, R, Rd, int(max_iter), float(smooth_eps), ctypes.byref(self.parameters),
         )
         if not self._handle:
             raise RuntimeError("tcs_mpc_controller_create() returned NULL")
 
-    def step(self, theta, omega, theta_ref) -> TcsMpcStepResult:
-        """求解一步：theta_ref 为未来 N 个控制周期的参考序列（长度 ≥ N）。
-        返回 TcsMpcStepResult(torque, theta, omega)。"""
+    def step(self, motion, theta_ref, time_s, disturbance=0.0, chassis_acceleration=0.0) -> TcsMpcStepResult:
+        """motion 为电机角度/速度、头部角度/速度；参考为未来 N 个头部目标。"""
+        if len(motion) != 4:
+            raise ValueError("双惯量机械状态需要四个分量")
+        state = TcsMpcState((c_double * 4)(*motion), disturbance, chassis_acceleration, round(time_s * 1e9))
         ref = (c_double * len(theta_ref))(*[float(v) for v in theta_ref])
         return _lib.tcs_mpc_controller_step(
-            self._handle, float(theta), float(omega), ref, len(theta_ref))
+            self._handle, ctypes.byref(state), ref, len(theta_ref))
+
+    def command_sent(self, torque, time_s):
+        _lib.tcs_mpc_controller_command_sent(self._handle, torque, round(time_s * 1e9))
 
     def get_last_ref(self):
         """最近一次 step 的参考（目标）序列（N 个）"""

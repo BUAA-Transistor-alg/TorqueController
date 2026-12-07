@@ -83,21 +83,15 @@ private:
 
 // ── 参数（与 pygame_control_mpc.py 一致）──
 constexpr double DT_CTRL = 0.01;              // 控制周期 (100 Hz)
-constexpr double FEEDBACK_DELAY_S = 0.010;    // 融合反馈滞后估计（秒），0 关闭外推
 constexpr int    MPC_PRED_N = 20;             // int(DELAY_TIME / DT_CTRL)，DELAY_TIME=0.2s
-constexpr double J      = 0.016541;
-constexpr double TAU_C  = 0.097297;
-constexpr double B_FRIC = 0.032100;
-constexpr double TAU_D  = 0.0;
 constexpr double MAX_TORQUE      = 1.0;
 constexpr double MAX_TORQUE_RATE = 40.0;
 constexpr double Q = 5.0;
-constexpr double R = 0.01;
+constexpr double R = 0.05;
 constexpr double Rd = 0.1;
-constexpr double VELOCITY_RESIDUAL_SCALE = 1.4; // 角速度残差系数，0 关闭
 constexpr int    MAX_ITER = 30;
 // 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)；很小正数）
-constexpr double SMOOTH_EPS = 1e-6;
+constexpr double SMOOTH_EPS = 1e-4;
 
 // ── 正弦目标 ──
 // target_yaw: ±30° 正弦
@@ -123,9 +117,6 @@ int main() {
     std::signal(SIGTERM, signalHandler);
 
     printf("=== control_demo (RobotController) ===\n");
-    printf("融合反馈恒速外推: %.1f ms\n", FEEDBACK_DELAY_S * 1000.0);
-    printf("角速度残差系数: %.3f（代价权重 %.3f）\n",
-           VELOCITY_RESIDUAL_SCALE, VELOCITY_RESIDUAL_SCALE * VELOCITY_RESIDUAL_SCALE);
     printf("正弦周期 %.1fs: target_yaw ±30°, pitch_target -10°~+20°, 相位差 90°\n", PERIOD_S);
     printf("yaw_world/sine_center 单位为度，chassis_rate/center_chassis_rate 单位为 rad/s；\n"
            "sine_center 为最近 %.1fs 世界系连续 yaw 的时间平均值，目标中心为 0°；\n"
@@ -133,20 +124,17 @@ int main() {
            "窗口完整后 center_valid=1。\n", PERIOD_S);
 
     // 一体化控制封装：通信 + 融合滤波器 + yaw MPC + 后台发送线程
-    // integral_gain: yaw 力矩积分补偿比例系数（默认 0.01）
+    // integral_gain：附加扰动力矩估计的过程噪声尺度（默认 0.01）
     // mpc_loop_period: McuMpcController 后台 loop 周期（秒，必须传参；0.01 = 100Hz）
     // mcu_linear_params 使用当前默认标定值（LinearParams{} 与默认构造等价）
     RobotController rc(DT_CTRL, MPC_PRED_N,
-                       J, TAU_C, B_FRIC, TAU_D,
                        MAX_TORQUE, MAX_TORQUE_RATE,
                        Q, R, Rd, MAX_ITER,
                        /*integral_gain=*/0.01,
                        /*mpc_loop_period=*/0.01,
                        McuDataPreprocessor::LinearParams{},
                        /*sequence_mode=*/false,
-                       /*smooth_eps=*/SMOOTH_EPS,
-                       /*feedback_delay_s=*/FEEDBACK_DELAY_S,
-                       /*velocity_residual_scale=*/VELOCITY_RESIDUAL_SCALE);
+                       /*smooth_eps=*/SMOOTH_EPS);
 
     // 等待融合数据就绪
     printf("等待融合数据就绪...\n");
@@ -167,13 +155,13 @@ int main() {
         // 设置发送参数 + mpc 目标（后台线程 100Hz 求解并发送）
         double yaw   = targetYaw(t);
         double pitch = targetPitch(t);
-        rc.set(/*auto_aim_enable=*/true, /*yaw_torque_only_mode=*/false,
+        rc.set(/*auto_aim_enable=*/true, /*yaw_torque_only_mode=*/true,
                yaw, pitch, /*fire=*/false, /*integral_enable=*/false);
 
         auto st = rc.getState();
         std::optional<SineCenterWindow::Estimate> center;
         if (st.fused.valid && st.mcu.valid) {
-            center = center_window.update(t, st.fused.imu_yaw_unwrapped,
+            center = center_window.update(t, st.fused.world_yaw,
                                           st.mcu.chassis_imu_omega);
         } else {
             center_window.clear();
@@ -189,7 +177,7 @@ int main() {
                    "center_t=%.2fs center_valid=%d | fused=%d | temperature=%d\n",
                    t, yaw / DEG2RAD, pitch / DEG2RAD,
                    st.fused.yaw_pos, st.fused.yaw_rate, st.mpc.yaw_torque,
-                   std::remainder(st.fused.imu_yaw_unwrapped, 2.0 * M_PI) / DEG2RAD,
+                   std::remainder(st.fused.world_yaw, 2.0 * M_PI) / DEG2RAD,
                    st.mcu.chassis_imu_omega, (int)st.mcu.valid,
                    center ? std::remainder(center->yaw, 2.0 * M_PI) / DEG2RAD : unavailable,
                    center ? center->chassis_rate : unavailable,

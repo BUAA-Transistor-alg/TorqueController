@@ -37,7 +37,6 @@ int main() {
                 packet.dt_one_tenth_ms = 10;
                 packet.crc32 = 0x12345678;
                 const auto result = tcs::compensateImuMount(packet);
-#if IS_INFANTRY_2
                 check(rotation(result).isApprox(rotation(packet) * mount, 1e-12));
                 check(result.gx == -packet.gx && result.gz == -packet.gz);
                 check(result.ax == -packet.ax && result.az == -packet.az);
@@ -45,11 +44,6 @@ int main() {
                 const auto restored = tcs::compensateImuMount(result);
                 check(rotation(restored).isApprox(rotation(packet), 1e-12));
                 check(restored.gx == packet.gx && restored.gz == packet.gz);
-#else
-                check(result.gx == packet.gx && result.gz == packet.gz);
-                check(result.ax == packet.ax && result.az == packet.az);
-                check(result.euler_roll == packet.euler_roll);
-#endif
                 check(result.gy == packet.gy && result.ay == packet.ay);
                 check(result.euler_yaw == yaw && result.euler_pitch == pitch);
                 check(result.frame_header1 == packet.frame_header1 &&
@@ -61,5 +55,5 @@ int main() {
             }
         }
     }
-    std::printf("IMU 安装补偿验证通过，启用状态：%d\n", IS_INFANTRY_2);
+    std::puts("IMU 安装补偿验证通过");
 }

@@ -98,9 +98,9 @@ typedef struct {
     TcsMcuReceivePacket_C mcu_packet;
 } TcsRobotLatestData_C;
 
-// ── 融合输出（IMU 高频 + MCU 低频）──
+// ── MCU 主导融合输出，保留原始头部 IMU 测量字段 ──
 typedef struct {
-    bool   valid;                // yaw_angle 绝对基准已到位
+    bool   valid;                // MCU 主导融合已就绪
     double yaw_pos;              // yaw 关节解卷绕位置 (rad, 多圈)
     double yaw_rate;             // yaw 关节速度 (rad/s)
     double chassis_yaw;          // 底盘 world 系 yaw（解卷绕）
@@ -155,6 +155,16 @@ bool tcs_robot_comm_send_to_imu(TcsRobotCommHandle* handle, const TcsImuSendPack
 void tcs_robot_comm_stop(TcsRobotCommHandle* handle);
 
 // ── yaw MPC 求解（参考序列 + 求解，不发送；返回将要发送的值）──
+
+// 双惯量辨识参数与附加跟踪代价；字段顺序与 tcs::MPCController::Parameters 一致。
+typedef struct {
+    double motor_inertia, head_inertia, stiffness, damping;
+    double motor_viscous, head_viscous, motor_coulomb, head_coulomb;
+    double constant_torque, input_delay, initial_gyro_bias;
+    double velocity_weight, relative_velocity_weight, twist_weight, observation_timeout;
+} TcsTwoInertiaParams_C;
+
+TcsTwoInertiaParams_C tcs_two_inertia_default_params(void);
 typedef void* TcsYawMpcHandle_C;
 
 typedef struct {
@@ -167,10 +177,9 @@ typedef struct {
 // 创建 yaw MPC 求解器（comm: tcs_robot_comm_create 返回的句柄）
 // smooth_eps: 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，很小正数）
 TcsYawMpcHandle_C tcs_yaw_mpc_create(TcsRobotCommHandle* comm, double dt_control, int N,
-                              double J, double tau_c, double b, double tau_d,
                               double max_torque, double max_torque_rate,
                               double Q, double R, double Rd, int max_iter,
-                              double smooth_eps);
+                              double smooth_eps, const TcsTwoInertiaParams_C* parameters);
 
 // 销毁
 void tcs_yaw_mpc_destroy(TcsYawMpcHandle_C handle);
@@ -192,16 +201,15 @@ typedef struct {
 // 创建封装并自动启动后台发送线程（周期默认 100Hz）
 // smooth_eps: 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，很小正数）
 TcsMcuMpcHandle_C tcs_mcu_mpc_create(TcsRobotCommHandle* comm, double dt_control, int N,
-                              double J, double tau_c, double b, double tau_d,
                               double max_torque, double max_torque_rate,
                               double Q, double R, double Rd, int max_iter,
-                              double smooth_eps);
+                              double smooth_eps, const TcsTwoInertiaParams_C* parameters);
 
 // 销毁（停止并 join 后台线程）
 void tcs_mcu_mpc_destroy(TcsMcuMpcHandle_C handle);
 
 // 设置发送参数 + mpc 目标（target_yaw 给 mpc，其余由封装类维护；
-// target_yaw 自动转换到与 imu_yaw_unwrapped 同一圈内的值）
+// target_yaw 自动转换到与姿态参考世界方向接近的等效角）
 void tcs_mcu_mpc_step(TcsMcuMpcHandle_C handle,
                   uint8_t auto_aim_enable, uint8_t yaw_torque_only_mode,
                   double target_yaw, float pitch_target_angle, uint8_t fire);
@@ -209,7 +217,7 @@ void tcs_mcu_mpc_step(TcsMcuMpcHandle_C handle,
 // 获取最新 mpc 结果（供显示）
 TcsMcuMpcState_C tcs_mcu_mpc_get_state(TcsMcuMpcHandle_C handle);
 
-// ── 直接暴露 MPCController（纯求解器，不依赖通信；供仿真/离线求解）──
+// ── 双惯量纯求解器：调用方提供两侧状态及实际提交的力矩历史 ──
 typedef void* TcsMpcControllerHandle_C;
 
 typedef struct {
@@ -218,23 +226,30 @@ typedef struct {
     double omega;   // 第一步预测速度 (rad/s)
 } TcsMpcStepResult_C;
 
-// 创建纯 MPC 求解器（dt_sim 通常与 dt_control 相同；模型:
-//   J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d，λ=100）
+typedef struct {
+    double motion[4];            // 电机角度/速度、头部角度/速度
+    double disturbance;
+    double chassis_acceleration;
+    int64_t time_ns;             // steady_clock 时间，纳秒
+} TcsMpcState_C;
+
+// 创建纯双惯量 MPC，积分子步由模型自动确定。
 // smooth_eps: 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，很小正数）
-TcsMpcControllerHandle_C tcs_mpc_controller_create(double dt_control, double dt_sim,
-                                            double J, double tau_c, double b, double tau_d,
+TcsMpcControllerHandle_C tcs_mpc_controller_create(double dt_control,
                                             double max_torque, double max_torque_rate,
                                             int N, double Q, double R, double Rd, int max_iter,
-                                            double smooth_eps);
+                                            double smooth_eps, const TcsTwoInertiaParams_C* parameters);
 
 // 销毁求解器
 void tcs_mpc_controller_destroy(TcsMpcControllerHandle_C handle);
 
-// 每步求解：theta/omega 为当前状态，theta_ref 为未来 N 个控制周期的参考序列
-// （长度需 ≥ N）；返回第一步控制力矩与第一步预测状态（不发送）
+// 每步输入四维机械状态与未来 N 个头部参考，返回力矩和电机侧第一步预测。
 TcsMpcStepResult_C tcs_mpc_controller_step(TcsMpcControllerHandle_C handle,
-                                    double theta, double omega,
+                                    const TcsMpcState_C* state,
                                     const double* theta_ref, int ref_len);
+
+// 回传成功提交的实际力矩及时间，用于输入延迟预测。
+void tcs_mpc_controller_command_sent(TcsMpcControllerHandle_C handle, double torque, int64_t time_ns);
 
 // 获取最近一次 step 的参考序列 / 预测位置序列（各 N 个，写入 out，
 // max_len 为 out 容量；返回实际写入的个数）

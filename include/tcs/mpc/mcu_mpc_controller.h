@@ -46,9 +46,9 @@ struct ControlRecord {
     double yaw_torque = 0.0;
     /// 本周期组装进报文的 pitch 参考，单位为弧度。
     double pitch_target_angle = 0.0;
-    /// 本周期结束时的 yaw 积分补偿力矩，单位为 N·m。
+    /// 本周期估计的附加扰动补偿力矩，单位为 N·m。
     double integral = 0.0;
-    /// 本周期实际采用的积分补偿开关。
+    /// 本周期实际采用的附加扰动估计开关。
     bool integral_enabled = false;
     /// 本周期报文中的自瞄开关。
     bool auto_aim_enable = false;
@@ -76,7 +76,7 @@ struct ControlRecordBatch {
 // - set(auto_aim_enable, yaw_torque_only_mode, target_yaw, pitch_target_angle,
 //      fire): 一次性设置全部发送参数与 mpc 目标。除 target_yaw 传给
 //      YawMpcController 外，其余参数由本类自己维护（后台线程读取使用）。
-//      target_yaw 在设置时自动转换到与 imu_yaw_unwrapped 角度差最小的等效角
+//      target_yaw 在设置时转换到与姿态参考世界方向接近的等效角
 //      （|差| ≤ π，且与 target_yaw 同向：target_adj ≡ target_yaw (mod 2π)）。
 // - 后台线程以构造传入的 loop_period（秒，默认 0.01 = 100Hz）为周期运行：
 //   从本类取最新 target_yaw 调用 YawMpcController::step，
@@ -97,36 +97,34 @@ public:
         double yaw_target_velocity = 0.0;
         double yaw_torque = 0.0;
         double delayed_target = 0.0;
-        double integral = 0.0;      // 当前积分值（积分补偿累积量）
+        double integral = 0.0;      // 所估计附加扰动力矩的相反数
         double loop_fps = 0.0;      // 后台 loop 线程真实帧率（滑动平均，帧/秒）
         uint64_t ticks_since_set = 0;   // 距上一次 set() 已过去的后台 loop 次数（loop 每循环一次 +1）
         std::vector<double> ref_sequence;   // 本次参考（目标）序列（N 个）
-        std::vector<double> pred_sequence;  // 本次预测位置序列（N 个）
+        std::vector<double> pred_sequence;  // 本次头部预测位置序列（N 个）
     };
 
     McuMpcController(RobotCommunication* comm, double dt_control, int N,
-                     double J, double tau_c, double b, double tau_d,
                      double max_torque, double max_torque_rate,
                      double Q, double R, double Rd, int max_iter,
                      double integral_gain = 0.01,
                      double loop_period = 0.01,
-                     double smooth_eps = 1e-6,
-                     double feedback_delay_s = 0.0,
-                     double velocity_residual_scale = 0.0);
+                     double smooth_eps = 1e-4,
+                     const MPCController::Parameters& parameters = MPCController::defaultParameters());
     ~McuMpcController();
 
     void start();   // 启动后台发送线程（可重复调用，幂等）
     void stop();    // 停止并 join
 
-    /// 线程安全地设置发送参数、MPC 单目标及积分补偿开关。
-    /// target_yaw 转换到与 imu_yaw_unwrapped 角度差最小的等效角。
+    /// 线程安全地设置发送参数、MPC 单目标及附加扰动估计开关。
+    /// target_yaw 转换到与姿态参考世界方向接近的等效角。
     /// frame_id、plan_id 必须同时提供或同时省略，与参考在同一临界区保存。
     void set(bool auto_aim_enable, bool yaw_torque_only_mode, double target_yaw,
              double pitch_target_angle, bool fire, bool integral_enable = false,
              std::optional<std::uint64_t> frame_id = std::nullopt,
              std::optional<std::uint64_t> plan_id = std::nullopt);
 
-    /// 设置 yaw、pitch、fire 序列及积分补偿开关；各通道独立存储、按序消费。
+    /// 设置 yaw、pitch、fire 序列及附加扰动估计开关；各通道独立存储、按序消费。
     /// yaw 首值转换到 imu_yaw ±π 内，后续值转换到前值 ±π 内；序列耗尽后保持末值。
     /// frame_id、plan_id 必须同时提供或同时省略，与序列在同一临界区保存。
     void set(bool auto_aim_enable, bool yaw_torque_only_mode,
@@ -160,7 +158,7 @@ private:
     mutable std::mutex set_mtx_;
     bool   auto_aim_enable_ = true;
     bool   yaw_torque_only_mode_ = false;
-    bool   integral_enable_ = false;   // 积分补偿开关（后台线程读取）
+    bool   integral_enable_ = false;   // 附加扰动估计开关（后台线程读取）
     double target_yaw_ = 0.0;
     double pitch_target_angle_ = 0.0;
     bool   fire_ = false;

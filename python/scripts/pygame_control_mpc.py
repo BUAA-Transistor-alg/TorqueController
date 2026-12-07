@@ -50,12 +50,6 @@ REFINE_N  = 1000
 DELAY_TIME = 0.2        # 秒
 MPC_PRED_N = int(DELAY_TIME / DT_CTRL)
 
-# ================== 辨识参数 (params/1/Identified_parameters.txt) ==================
-J       = 0.024986
-TAU_C   = 0.122514
-B_FRIC  = 0.025648
-TAU_D   = 0.0            # tau_d 设为 0
-
 # ================== 约束 ==================
 MAX_TORQUE      = 1.0    # 最大力矩 (N·m)
 MAX_TORQUE_RATE = 40.0   # 最大力矩变化率 (N·m/s)
@@ -63,7 +57,7 @@ MAX_TORQUE_RATE = 40.0   # 最大力矩变化率 (N·m/s)
 # ================== MPC 目标函数 ==================
 # 位置跟踪误差: 平滑绝对值 sqrt(err²+a)（a 很小正数，err≈0 附近连续可导，
 # 大误差近似 |err|，不再按平方放大）；控制量与力矩变化率仍为均方误差
-ABS_SMOOTH_EPS  = 1e-6
+ABS_SMOOTH_EPS  = 1e-4
 
 # ================== 波形图参数（与 pygame_control.py 一致）==================
 WAVE_LEFT   = 80
@@ -264,9 +258,8 @@ def main():
     # 实车 MCU 控制封装（C++ 后台 100Hz：参考序列 + MPC 求解 + 发送）
     mcu_mpc = robot.create_mcu_mpc(
         dt_control=DT_CTRL, N=MPC_PRED_N,
-        J=J, tau_c=TAU_C, b=B_FRIC, tau_d=TAU_D,
         max_torque=MAX_TORQUE, max_torque_rate=MAX_TORQUE_RATE,
-        Q=5.0, R=0.01, Rd=0.1, max_iter=30,
+        Q=5.0, R=0.05, Rd=0.1, max_iter=30,
         smooth_eps=ABS_SMOOTH_EPS,
     )
 
@@ -367,7 +360,7 @@ def main():
             mpc_target_yaw = target_yaw
 
         # ── 设置发送参数 + mpc 目标（后台线程 100Hz 求解并发送）──
-        mcu_mpc.set(auto_aim_enable=1, yaw_torque_only_mode=0,
+        mcu_mpc.set(auto_aim_enable=1, yaw_torque_only_mode=1,
                     target_yaw=mpc_target_yaw, pitch_target_angle=target_pitch,
                     fire=0)
 

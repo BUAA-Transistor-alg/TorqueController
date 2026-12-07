@@ -2,7 +2,7 @@ AI生成的说明，看了一下基本没有问题，主要用RobotController就
 
 # TorqueController — 云台偏航轴力矩控制系统
 
-RoboMaster 云台偏航轴（yaw）力矩控制系统：上位机通过 USB 串口与电控 MCU、独立 IMU 通信，融合高频 IMU 与低频 MCU 数据，用 **MPC（模型预测控制）** 求解力矩指令，并通过 C++ / Python 两种方式驱动实车。
+RoboMaster 云台偏航轴（yaw）力矩控制系统：上位机通过 USB 串口与电控 MCU、独立 IMU 通信，以 MCU 编码器提供实时反馈，结合头部 IMU 修正底盘姿态，用 **MPC（模型预测控制）** 求解力矩指令，并通过 C++ / Python 两种方式驱动实车。
 
 核心：**`RobotController` 一体化封装类** —— 外部程序只需实例化一个类即可完成"通信 + 融合 + MPC 求解 + 后台发送（周期由 `mpc_loop_period` 指定，默认示例 100Hz）"的全部控制闭环。
 
@@ -50,16 +50,15 @@ target_link_libraries(your_target PRIVATE tcs::robot_comm_c)
 bash ./build.sh            # 等价于 cmake + make -j$(nproc)
 ```
 
-IMU 绕 Y 轴旋转 180° 安装时，启用安装补偿后构建（在子模组目录执行）：
+IMU 固定采用绕 Y 轴旋转 180° 的安装补偿，在子模组目录执行：
 
 ```bash
-cmake -S . -B build -DIS_INFANTRY_2=ON
+cmake -S . -B build
 cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ```
 
-`IS_INFANTRY_2` 默认关闭；恢复原安装方式时配置为 `OFF` 并重新编译。
-该选项也可在父工程配置时传入。`ImuCommunication` 在报文通过 CRC 校验后统一转换数据，
+`ImuCommunication` 在报文通过 CRC 校验后统一转换数据，
 `control_demo`、`pitch_calibration`、`test_control` 和 `RobotController` 均使用转换后的数据。
 角速度和加速度的 X、Z 分量反向，Y 分量保持原值；ZXY 姿态右乘 `Ry(π)`，
 `euler_yaw`、`euler_pitch` 保持原值，`euler_roll` 增加 π 并归一化到 `(-π, π]`。
@@ -86,51 +85,48 @@ ctest --test-dir build --output-on-failure
 
 ### 3.1 构造
 
-`RobotController` 构造函数的可选参数 `feedback_delay_s` 是融合反馈整体滞后的估计秒数，
-默认 `0.0` 关闭补偿。`control_demo.cpp` 的 `FEEDBACK_DELAY_S` 设置为 `0.010` 秒，
-启动时打印当前外推时间；手动比较延迟影响时可分别设置 `0.0`、`0.005`、`0.010` 并重新编译。
-比较期间保持目标轨迹、MPC 权重、模型参数和约束相同。
+MCU 主导位姿重建直接采用编码器角度与角速度。头部 IMU 更新时，将 MCU yaw
+参考按角速度外推到 IMU 采样时刻，再以 0.5Hz 带宽修正底盘航向偏差和 pitch/roll。
+`getState().strict` 使用 Ceres 联合求解底盘姿态与关节角，保持原始头部 IMU 姿态，
+并严格满足 `R_head = R_chassis Rz(yaw_joint) Rx(pitch_joint)`。
+底盘参考局部 x/y/z 旋转置信尺度分别为 0.30°、0.30°、0.20°。
+`mcu_at_imu` 保存与 IMU 同时刻的参考；两类测量到齐后该字段有效。
+双惯量状态估计使用编码器电机角度/速度和 IMU 头部角度/速度，联合估计航向偏差、
+gyro 偏置及附加扰动力矩。世界目标减去外推后的底盘航向，得到头部关节参考；
+头部观测已包含联合姿态的 yaw 修正。发送 pitch 时减去同一姿态快照的 pitch 修正量。
 
-补偿在构造 MPC 初始状态和参考序列前执行恒速外推：
-`theta += yaw_rate * feedback_delay_s`，
-`imu_yaw += (yaw_rate + chassis_imu_omega) * feedback_delay_s`，角速度保持原值。
-关节位置与世界系云台方向使用相同的估计时刻，底盘旋转也纳入参考转换。
-该参数依赖融合反馈整体滞后的假设，无法自动测量 MCU/IMU 各自的延迟，
-也未建立指令发送到执行的延迟模型。原始接收数据和 `getState().fused` 保留测量语义。
-恒速近似没有估计延迟期间的角加速度；已有角速度偏置也会参与外推。
-该参数目前通过 C++ 构造接口传入。
-
-构造函数末尾的 `velocity_residual_scale` 控制角速度惩罚，默认 `0.0` 关闭。
-每个预测步增加残差 `velocity_residual_scale * omega_pred[k]`，
-因此代价增加 `velocity_residual_scale² * omega_pred[k]²`；该项抑制关节角速度，目标速度为零。
-`control_demo.cpp` 通过 `VELOCITY_RESIDUAL_SCALE = 1.4` 启用，实际代价权重为 `1.96`，
-启动时显示系数与权重。残差总数为 `4*N-1`。
+构造函数末尾的 `MPCController::Parameters` 接收电机、头部惯量，传动刚度与阻尼，两侧摩擦，
+输入延迟及头部速度、相对速度、扭转角的代价权重。更换车辆时传入对应的参数即可。
+`MPCController::defaultParameters()` 返回最新实测辨识值，调用方可以修改该副本后传入控制器。
+内部参数存储、校验、动力学方程与 RK4 积分封装在 `MPCController` 的 `private` 中。
+控制端按各自报文时间更新观测，超过 `observation_timeout` 时立即报告错误。
+预测使用成功提交的实际力矩历史处理输入延迟；RK4 子步上限为 1ms，并满足摩擦及弹性模态尺度。
+MPC 跟踪头部位置与速度，发送电机侧位置/速度预测，力矩同时受幅值及变化率约束。
+`integral_enable` 开启附加慢速扰动力矩估计，`integral_gain` 为该状态的过程噪声尺度。
 
 ```cpp
 #include "tcs/RobotController.h"
 
 // 所有 C++ 类型都在 namespace tcs 内（本仓库源码内部用 tcs:: 全限定名，下同）
 // dt_control: 控制周期（秒）；N: MPC 预测步数
-// J/tau_c/b/tau_d: 辨识参数（params/1/Identified_parameters.txt，tau_d 通常置 0）
+// parameters：双惯量辨识参数、输入延迟与附加代价，见 tcs::MPCController::Parameters。
 // max_torque/max_torque_rate: 约束（N·m / N·m/s）
 // Q/R/Rd/max_iter: MPC 代价权重与迭代上限
 //   （目标函数: 位置跟踪误差 = Q·sqrt(err²+smooth_eps)（平滑绝对值），
 //    控制量 = R·u²、力矩变化率 = Rd·Δu²（均方误差））
 // smooth_eps: 位置误差平滑绝对值常数 a（sqrt(err²+a) 中的 a，很小的正数，
-//             默认 1e-6；可省略）
-// integral_gain: yaw 力矩积分补偿比例系数（必须传参）
+//             默认 1e-4；可省略）
+// integral_gain：附加扰动力矩估计的过程噪声尺度（必须传参）
 // mpc_loop_period: McuMpcController 后台 loop 周期（秒，必须传参，无默认值；
 //                   0.01 = 100Hz）
 // mcu_linear_params: MCU 数据线性映射标定参数（默认构造为当前标定值）
 // sequence_mode: 是否选择序列模式（默认 false）
 tcs::RobotController rc(0.01, 20,
-                        0.016541, 0.097297, 0.0321, 0.0,
-                        1.0, 40.0, 5.0, 0.01, 0.1, 30,
+                        1.0, 40.0, 5.0, 0.05, 0.1, 30,
                         0.01,
                         0.01,
                         tcs::McuDataPreprocessor::LinearParams{});
-// 如需调整平滑绝对值常数 a（默认 1e-6）:
-// tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false, 1e-6);
+// 显式指定模型：构造函数末尾传入 sequence_mode、smooth_eps、MPCController::Parameters。
 ```
 
 构造内部自动完成：建立 MCU/IMU 串口通信与融合滤波器（`tcs::RobotCommunication`）、建立 yaw MPC 封装（`tcs::McuMpcController`，含参考序列 + 求解 + **后台发送线程**，周期 = `mpc_loop_period`，线程已自动启动）。
@@ -140,16 +136,15 @@ tcs::RobotController rc(0.01, 20,
 ```cpp
 // 参数顺序: auto_aim_enable, yaw_torque_only_mode, target_yaw, pitch_target_angle,
 //           fire, integral_enable（必须传参）
-// target_yaw 会自动转换到与 imu_yaw_unwrapped 角度差最小的等效角（与 target 同向）
-// integral_enable=true: yaw 力矩积分补偿（积分值 += integral_gain * (上一步预测值 −
-//   这一步实际角度)，第一次 step 不计算；yaw_torque 加积分后限幅到 ±max_torque）
-// integral_enable=false: 积分值清空为 0
+// target_yaw 会自动转换到与 strict.worldYawReference() 接近的等效角。
+// integral_enable=true：估计附加慢速扰动力矩并纳入模型预测。
+// integral_enable=false：关闭附加扰动力矩估计。
 rc.set(true,   // auto_aim_enable
-       false,  // yaw_torque_only_mode（0=力矩+位置+速度）
+       true,   // yaw_torque_only_mode，仅施加求解力矩
        1.57,   // target_yaw (rad，多圈语义)
        0.1,    // pitch_target_angle (rad)
        false,  // fire
-       false); // integral_enable（积分补偿开关）
+       false); // integral_enable，附加扰动估计开关
 ```
 
 每次调用即更新目标，后台发送线程（周期 = `mpc_loop_period`，默认示例 100Hz）持续读取最新目标、求解 MPC 并发送 MCU。
@@ -160,7 +155,7 @@ rc.set(true,   // auto_aim_enable
 ### ⚠️ 重点：yaw 轴控制延后 dt_control × N
 
 - **yaw 轴**：传入 `set` 的 `target_yaw` 会进入**内部延迟缓冲**（保留最近 N 个目标，即延迟 `dt_control × N` = 0.01 × 20 = **0.2s**）。MPC 的参考序列使用**延迟后的目标**（可通过 `st.mpc.delayed_target` 查看当前实际参考）。因此 **yaw 的实际响应相对输入目标延后约 0.2s**（有意设计：MPC 在预测窗口内跟踪延迟目标，模拟目标前瞻语义）。
-- **其他控制不受影响**：`pitch_target_angle`、`auto_aim_enable`、`yaw_torque_only_mode`、`fire` 均为**直接透传**，后台线程立即用最新设置值发送，**无任何延迟**。pitch 等轴的控制实时性不受影响。
+- `pitch_target_angle` 减去联合姿态的 `pitch_correction` 后发送；`auto_aim_enable`、`yaw_torque_only_mode`、`fire` 使用最新设置值发送。
 
 若需调整 yaw 延迟时长，改变构造参数 `N`（或 `dt_control`）即可：延迟 = `dt_control × N`。
 
@@ -171,12 +166,13 @@ auto st = rc.getState();
 
 st.mcu    // MCU 原始数据（经预处理）：yaw_angle 多圈、yaw_omega、pitch_angle、chassis_imu_*、温度等
 st.imu    // IMU 原始数据：gx/gy/gz、ax/ay/az、euler_yaw/pitch/roll、dt_one_tenth_ms
-st.fused  // 融合滤波器输出：yaw_pos（解卷绕多圈）、yaw_rate（高频）、chassis_yaw/pitch/roll、imu_yaw_unwrapped
+st.fused  // MCU 实时输出：yaw_pos/yaw_rate、chassis_yaw/pitch/roll、world_yaw、chassis_imu_omega
+st.strict // 联合姿态、mcu_at_imu、yaw/pitch_correction、base_correction、rotation_residual
 st.mpc    // MPC 状态：yaw_target_angle / yaw_target_velocity / yaw_torque / delayed_target
-          //   + integral      （当前积分值，积分补偿累积量）
+          //   + integral      （所估计附加扰动力矩的相反数）
           //   + loop_fps      （McuMpcController 后台 loop 真实帧率，滑动平均，帧/秒）
-          //   + ref_sequence  （最新一次运算的目标位置序列，N 个）
-          //   + pred_sequence （最新一次运算的预测位置序列，N 个，与 ref 逐点对应）
+          //   + ref_sequence  （头部关节目标序列，N 个）
+          //   + pred_sequence （头部预测位置序列，N 个，与 ref 逐点对应）
 ```
 
 ### 3.4 完整示例
@@ -188,8 +184,8 @@ st.mpc    // MPC 状态：yaw_target_angle / yaw_target_velocity / yaw_torque / 
 #include <chrono>
 
 int main() {
-    tcs::RobotController rc(0.01, 20, 0.016541, 0.097297, 0.0321, 0.0,
-                            1.0, 40.0, 5.0, 0.01, 0.1, 30,
+    tcs::RobotController rc(0.01, 20,
+                            1.0, 40.0, 5.0, 0.05, 0.1, 30,
                             0.01, 0.01, tcs::McuDataPreprocessor::LinearParams{});
     // 等待融合就绪
     while (!rc.getState().fused.valid)
@@ -197,7 +193,7 @@ int main() {
 
     double t = 0;
     while (true) {
-        rc.set(true, false, 0.5 * std::sin(t), 0.1, false, false);   // 正弦目标
+        rc.set(true, true, 0.5 * std::sin(t), 0.1, false, false);   // 正弦目标
         auto st = rc.getState();
         // 用 st.mcu / st.imu / st.fused / st.mpc 做任何事
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -224,7 +220,7 @@ int main() {
 
 运行姿态调试程序：`./build/test_control`。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 显示严格反解姿态，`Esc` 退出。右侧显示安装补偿后的 IMU、原始 MCU、标定后的 MCU、融合与严格反解数据，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。
 
-模型使用 ZXY 旋转约定，pitch 绕 x 轴，云台朝向为 +Y。`IS_INFANTRY_2=ON` 时，IMU 安装补偿自动应用于融合输入和白色线框。车辆世界位置固定，几何尺寸与关节高度为示意值，集中定义在 `src/test_control.cpp` 开头。程序没有串口发送调用。默认字体路径为 `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`，可以通过 `--font PATH` 指定；`--frames N --screenshot PATH.bmp` 可在运行指定帧数后保存窗口截图并退出。
+模型使用 ZXY 旋转约定，pitch 绕 x 轴，云台朝向为 +Y。IMU 安装补偿自动应用于融合输入和白色线框。车辆世界位置固定，几何尺寸与关节高度为示意值，集中定义在 `src/test_control.cpp` 开头。程序没有串口发送调用。默认字体路径为 `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`，可以通过 `--font PATH` 指定；`--frames N --screenshot PATH.bmp` 可在运行指定帧数后保存窗口截图并退出。
 
 查看模型效果：`./build/test_control --demo`。该模式按照当前安装选项生成模拟 IMU 数据，经过安装补偿与实际融合滤波器后显示，窗口标注 `DEMO`，不打开串口。
 
@@ -300,24 +296,30 @@ mpc/（历史目录已并入 src/mpc + include/tcs/mpc）
 
 ## 6. 数据流
 
-```
-MCU(低频) ──┐
-            ├─► YawChassisFusion（IMU 高频积分 + MCU 校正）──► fused(yaw_pos/yaw_rate/chassis/imu_yaw)
-IMU(高频) ──┘
-                                          │
-   target_yaw ──► tcs::RobotController::set ──► tcs::McuMpcController(后台loop,周期=mpc_loop_period)
-                                          │  参考序列(延迟dt*N + 底盘修正) ──► MPC 求解
-                                          ▼
-                                   McuSendPacket ──► MCU 执行
+```mermaid
+flowchart TD
+    MCU[MCU 编码器与底盘航向] --> Fusion[MCU 主导位姿重建]
+    IMU[头部 IMU] --> Fusion
+    Fusion --> Fused[实时编码器反馈与重建姿态]
+    Fusion --> Strict[Ceres 底盘姿态与关节角联合优化]
+    Strict --> Vision[视觉姿态与弹道计算]
+    Vision --> Target[世界目标序列]
+    Strict --> Reference[头部关节参考转换]
+    Target --> Reference
+    Reference --> MPC[MPC 求解]
+    Fused --> Observer[双惯量状态估计]
+    Strict --> Observer
+    Observer --> MPC
+    MPC --> Send[MCU 指令发送]
 ```
 
 ## 7. 注意事项
 
-- **yaw 轴控制延后 `dt_control × N`（默认 0.2s）**：`set` 的 `target_yaw` 经内部延迟缓冲后才进入 MPC 参考序列；`pitch_target_angle` 等其余发送参数直接透传、无延迟（详见 2.2 节重点说明）
-- `target_yaw` 为多圈连续角度（非 wrap 到 [−π,π]），`set` 内自动卷绕到与 `imu_yaw_unwrapped` 差最小的等效角
-- 融合滤波器当前假设底盘与地面平行（`chassis_imu_yaw/omega` 直接利用）
+- **yaw 轴单目标模式延后 `dt_control × N`（默认 0.2s）**：`set` 的 `target_yaw` 经内部延迟缓冲后进入 MPC 参考序列；pitch 目标减去姿态修正量后发送。
+- `target_yaw` 为多圈连续角度，`set` 内自动卷绕到与 `strict.worldYawReference()` 接近的等效角
+- 底盘 pitch/roll 通过头部 IMU 与关节编码器反解后低通修正，底盘航向使用 `chassis_imu_yaw/omega`。
 - 实机使用前建议先运行 `tcs_test_serial` 确认通信，再运行 `control_demo` 验证控制，最后使用 `pygame_control_mpc.py` 交互控制。
-- 辨识参数修改后需同步更新各程序的 J/τ_c/b/τ_d（`pygame_control_mpc.py`、`control_demo.cpp`、`tcs::RobotController` 构造参数）
+- 主程序通过 `robot_controller.two_inertia` 配置构造 `MPCController::Parameters`；约束及 Q/R/Rd 在 `robot_controller` 中配置。
 - 所有 C++ 类型都在 `namespace tcs` 内（`tcs::RobotController`、`tcs::YawChassisFusion`、
   `tcs::mcu::SendPacket` …），C ABI 符号带 `tcs_` 前缀、C 类型带 `Tcs` 前缀——与子模组
   `tcbs` 同进程共存时不会串符号。父工程若原先写的是 `RobotController::State`，

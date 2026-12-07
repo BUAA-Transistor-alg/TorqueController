@@ -2,163 +2,164 @@
 #define TCS_FUSION_FILTER_H
 
 #include <mutex>
+#include <chrono>
+#include <optional>
+#include <array>
 
 namespace tcs {
 
 // ============================================================================
-// YawChassisFusion — 高频 yaw 轴与底盘姿态融合滤波器
+// YawChassisFusion — MCU 主导的云台位姿重建与底盘姿态联合滤波器
 //
-// 输入（融合）:
-//   - IMU（高频 ~1kHz，本地时钟积分）: euler_yaw/pitch/roll（world 系姿态，
-//     无误差）、gx/gy/gz（绕 IMU 本体角速度）
-//   - MCU（yaw 相关字段低频 <10Hz，pitch 近似实时）: yaw_angle（yaw 关节编码器，
-//     多圈绝对）、yaw_omega（关节速度，MCU 直接测量，作低频速度基准）、
-//     pitch_angle（pitch 关节角）
+// 输入：
+//   - MCU（约 500Hz，按每个报文更新）：yaw_angle（编码器多圈角度）、
+//     yaw_omega（编码器关节角速度）、pitch_angle（标定后的 pitch 关节角）、
+//     chassis_imu_yaw/omega（底盘 IMU 航向与角速度）。
+//   - 头部 IMU（约 1kHz，按每个报文更新）：euler_yaw/pitch/roll，
+//     为完成安装补偿的世界姿态测量；gx/gy/gz 保留输入接口。
+//   - sampled_at：steady_clock 接收时间；每类报文的时间必须严格递增。
 //
-// 坐标系（遵循 RobotTfTree，ZXY 约定: R = Rz(yaw)·Rx(pitch)·Ry(roll)）:
-//   链: chassis(yaw_c,pitch_c,roll_c) → yaw 关节 Rz(yaw_joint) → pitch 关节
-//       Rx(pitch_joint) → head → imu（imu 与 head 固连，仅平移）
-//   R_head = R_chassis · Rz(yaw_joint) · Rx(pitch_joint)
-//   （物理 pitch 轴绕 x，由用户确认）
+// 坐标系（遵循 RobotTfTree，ZXY 约定：R = Rz(yaw) Rx(pitch) Ry(roll)）：
+//   链：chassis → yaw 关节 Rz(yaw_joint) → pitch 关节 Rx(pitch_joint)
+//       → head → imu（IMU 与 head 固连，安装旋转已由通信层补偿）。
+//   R_head = R_chassis Rz(yaw_joint) Rx(pitch_joint)，物理 pitch 轴绕 x。
 //
-// 输出（高频，跟 IMU 包频率）:
-//   - yaw_pos    : yaw 关节解卷绕位置（rad，多圈连续）
-//   - yaw_rate   : yaw 关节速度（rad/s）
-//   - chassis_*  : 底盘 world 系欧拉角（yaw 解卷绕，pitch/roll 为 ZXY 反解值）
-//   - imu_yaw_unwrapped : IMU euler yaw 解卷绕（多圈连续）
+// 实时重建（onMcuOnTime，每个 MCU 报文发布 McuPrimaryOutput）：
+//   - yaw_pos/yaw_rate 直接采用该报文的编码器角度与角速度。
+//   - 底盘 yaw 为解卷绕后的 chassis_imu_yaw 加头部 IMU 低频偏差修正；
+//     底盘 pitch/roll 使用最近一次低频姿态估计。
+//   - 按姿态链重建头部 world_yaw，并选择连续等效圈数。
+//   - 首次头部 IMU 修正完成后，后续 MCU 报文将 valid 置为 true。
 //
-// 算法（不使用任何差分计算速度）:
-//   - 底盘姿态: R_chassis = R_head · (Rz(yaw_joint)·Rx(pitch_joint))ᵀ，
-//     用 MCU yaw_angle（多圈绝对）反解（避免依赖 yaw_pos 造成反馈）
-//   - yaw 关节速度（互补滤波，无差分）:
-//     yaw_rate_proj = gy·sin(pitch_joint) + gz·cos(pitch_joint)
-//     （yaw 关节轴在 IMU 本体系 = (0, sin p, cos p)）
-//     yaw_rate = yaw_rate_proj − 低通(yaw_rate_proj − yaw_omega)
-//     —— 高频来自 IMU gyro 投影，低频基准来自 MCU yaw_omega（直接测量），
-//        低通项吸收 gyro 偏置与低频底盘贡献，不做任何数值差分
-//   - yaw 位置: 高频积分 + MCU yaw_angle（多圈绝对）慢速位置级校正（消漂移）
-//   - bias（imu_yaw_unw − yaw_pos − chassis_yaw）持续修正：静止时快速、
-//     运动时缓慢，向反解隐含偏置收敛（补偿 yaw_pos 缓慢漂移）
+// 底盘低频修正（onImu）：
+//   - 使用 MCU yaw_omega 和 chassis_imu_omega 将关节 yaw 与底盘 yaw
+//     外推到 IMU 采样时刻；pitch 保持最近一次编码器测量。
+//   - 由 R_chassis_observed = R_head (Rz(yaw_joint) Rx(pitch_joint))^T
+//     得到底盘姿态观测；首次观测建立航向偏差与 pitch/roll 基准。
+//   - 后续修正的截止频率为 0.5Hz，alpha = 1-exp(-2π·0.5·dt)，
+//     航向偏差与 pitch/roll 均按实际 IMU 时间间隔更新。
+//   - 缓存原始头部姿态与同时刻 MCU 参考，后续 MCU 更新保持该参考快照。
 //
-// imu_weight（构造参数，默认 1.0）: 直接控制的 IMU 数据的信任权重。
-//   权重越高 → 所有低频（MCU）校正强度越低（各校正增益统一 ÷ imu_weight）：
-//     - 位置级校正 KP（MCU yaw_angle 绝对位置）
-//     - 速度互补滤波低通系数（MCU yaw_omega 低频基准）
-//     - bias 修正增益（MCU 反解驱动）
-//   默认 1.0 即完全信任 IMU；<1 更信 MCU（校正更强），>1 更信 IMU（校正更弱）。
+// 底盘姿态与关节角联合优化（strictPose，使用 Ceres）：
+//   - 在参考编码器附近求解 yaw/pitch 修正，修正范围为 [-π, π]。
+//   - 根据头部测量与修正关节角构造底盘姿态，严格闭合整条姿态链。
+//   - 最小化底盘参考坐标系中的加权旋转修正；局部 x/y/z 的置信尺度
+//     分别为 0.30°、0.30°、0.20°，尺度越小越信任该方向的底盘参考。
+//   - 复制状态快照后释放互斥锁执行求解，求解失败时抛出异常。
+//
+// 输出（角度单位 rad，角速度单位 rad/s）：
+//   - McuPrimaryOutput：yaw_pos/yaw_rate、chassis_yaw/pitch/roll、
+//     world_yaw、同一 MCU 报文的 chassis_imu_omega；yaw 保持多圈连续。
+//   - StrictPose：原始 IMU 姿态、联合优化底盘姿态与关节角、mcu_at_imu、
+//     yaw/pitch_correction、base_correction、rotation_residual。
+//     欧拉角 wrap 到 (-π, π]；两类测量到齐后 mcu_at_imu 有效。
+//   - worldYawReference()：参考编码器多圈 yaw + yaw_correction +
+//     优化后的底盘 yaw，与弹道世界目标的表示约定一致。
+//   - imuYawUnwrapped()：原始头部 IMU yaw 的连续测量，供诊断接口读取。
+//
+// 双惯量控制端同时使用电机反馈和修正后的头部观测，世界 yaw 目标减去
+// 优化底盘 yaw 与底盘运动外推后得到头部参考；pitch 目标减去 pitch_correction。
 // ============================================================================
-
 class YawChassisFusion {
 public:
-    // 严格反解数据包（独立输出，非 Output 子结构）：
-    // 使用当前 IMU 欧拉角（始终为 imu 传来的数据，缺失时为 0）+ pitch_angle + yaw_pos
-    // 严格反解底盘欧拉角，保证 R_imu = R_chassis·Rz(yaw_pos)·Rx(pitch_angle) 恒成立。
-    // 包内所有角度均缠绕到 (-π, π]；数据始终有效，所需数据缺失时以 0 参与计算。
-    struct StrictPose {
-        // ── 反解输入快照（wrap 到 (-π, π]）──
-        double imu_euler_yaw = 0.0;
-        double imu_euler_pitch = 0.0;
-        double imu_euler_roll = 0.0;
-        double yaw_pos = 0.0;       // 反解所用的 yaw 关节位置（wrap 后）
-        double pitch_angle = 0.0;   // 反解所用的 pitch 关节角（wrap 后）
-        // ── 严格反解结果（wrap 到 (-π, π]）──
+    // IMU 采样时刻的 MCU 参考；yaw 按角速度推算，pitch 保持最近测量值。
+    struct McuPoseAtImu {
+        std::chrono::steady_clock::time_point imu_sampled_at;
+        std::chrono::steady_clock::time_point mcu_sampled_at;
+        double yaw_pos = 0.0;
+        double pitch_angle = 0.0;
         double chassis_yaw = 0.0;
         double chassis_pitch = 0.0;
         double chassis_roll = 0.0;
     };
 
-    struct Output {
-        bool   valid = false;
-        double yaw_pos = 0.0;            // yaw 关节解卷绕位置 (rad, 多圈)
-        double yaw_rate = 0.0;           // yaw 关节速度 (rad/s)
-        double chassis_yaw = 0.0;        // 底盘 world 系 yaw（解卷绕）
-        double chassis_pitch = 0.0;      // 底盘 world 系 pitch (rad)
-        double chassis_roll = 0.0;       // 底盘 world 系 roll (rad)
-        double imu_yaw_unwrapped = 0.0;  // IMU euler yaw 解卷绕 (rad)
+    // 按底盘置信尺度联合求解底盘与关节角，通过构造保证姿态链闭合。
+    // 所有欧拉角 wrap 到 (-π, π]，原始头部 IMU 姿态保持完整。
+    struct StrictPose {
+        bool imu_valid = false;
+        std::chrono::steady_clock::time_point imu_received_at{};
+        double gx = 0.0, gy = 0.0, gz = 0.0; // 同一 IMU 报文的本体角速度，rad/s
+        double imu_euler_yaw = 0.0;
+        double imu_euler_pitch = 0.0;
+        double imu_euler_roll = 0.0;
+        double yaw_pos = 0.0;
+        double pitch_angle = 0.0;
+        double chassis_yaw = 0.0;
+        double chassis_pitch = 0.0;
+        double chassis_roll = 0.0;
+        std::optional<McuPoseAtImu> mcu_at_imu;
+        double yaw_correction = 0.0;   // 相对参考编码器 yaw 的修正量，rad
+        double pitch_correction = 0.0; // 相对参考编码器 pitch 的修正量，rad
+        // 相对 MCU 底盘参考的右乘旋转向量，表达在参考底盘坐标系，rad。
+        std::array<double, 3> base_correction{};
+        // 重建头部与原始 IMU 姿态之间的旋转残差，表达在预测头部坐标系。
+        std::array<double, 3> rotation_residual{};
+
+        double worldYawReference() const;
     };
 
-    // imu_weight: 直接控制的 IMU 数据信任权重（>0，默认 1.0）
-    explicit YawChassisFusion(double imu_weight = 5.0);
+    struct McuPrimaryOutput {
+        bool valid = false;            // 首次 IMU 修正后，在 MCU 更新时就绪
+        std::chrono::steady_clock::time_point received_at{};
+        double yaw_pos = 0.0;           // MCU 编码器角度，rad，多圈连续
+        double yaw_rate = 0.0;          // MCU 编码器角速度，rad/s
+        double chassis_yaw = 0.0;       // 底盘世界 yaw，rad，多圈连续
+        double chassis_pitch = 0.0;
+        double chassis_roll = 0.0;
+        double world_yaw = 0.0;         // 重建的头部世界 yaw，rad，多圈连续
+        double chassis_imu_omega = 0.0; // 同一 MCU 报文中的底盘 yaw 角速度，rad/s
+    };
 
-    // 高频路径：每个 IMU 包调用（内部用本地时钟积分）
     void onImu(double euler_yaw, double euler_pitch, double euler_roll,
-               double gx, double gy, double gz);
+               double gx, double gy, double gz,
+               std::chrono::steady_clock::time_point sampled_at = std::chrono::steady_clock::now());
+    void onMcuOnTime(double yaw_angle, double yaw_omega, double pitch_angle,
+                     double chassis_imu_yaw, double chassis_imu_omega,
+                     std::chrono::steady_clock::time_point sampled_at = std::chrono::steady_clock::now());
 
-    // 低频路径：每个 MCU 包调用（yaw 字段值变化检测做位置校正；
-    // chassis_imu_yaw/omega 为底盘 IMU 数据，水平假设下直接利用：
-    //   yaw_rate = gy·sin p + gz·cos p − chassis_imu_omega − gyro偏置
-    //   bias 修正用 chassis_imu_yaw（底盘 yaw 直接观测））
-    void onMcu(double yaw_angle, double yaw_omega, double pitch_angle,
-               double chassis_imu_yaw, double chassis_imu_omega);
-
-    // 读取融合输出（线程安全：回调线程写、主线程读）
-    Output output() const;
-
-    // 读取严格反解数据包（线程安全；读取时基于当前状态即时计算，
-    // 始终有效，缺失数据以 0 参与，所有角度 wrap 到 (-π, π]）
+    McuPrimaryOutput mcuPrimaryOutput() const;
+    double imuYawUnwrapped() const;
+    // 同时复制 IMU 和对应的 MCU 快照，释放状态锁后执行求解。
     StrictPose strictPose() const;
-
-    // 重新锚定 imu_yaw_unwrapped：将其设到与 yaw_pos 夹角最近的圈内
-    // （|差| ≤ π）。用于解卷绕错位（imu_yaw_unwrapped 与 yaw_pos 相差数圈）后的修复；
-    // 同时补偿 bias_，保持 chassis_yaw 输出连续。线程安全。
     void reanchorImuYaw();
-
-    // 复位（重上电/重连时调用）
     void reset();
 
 private:
-    static double nowSeconds();
-
-    // 解卷绕：将 angle（卷绕到 ~(-π,π]）延展为与 prev 连续的绝对值
+    static StrictPose solveJointPose(const StrictPose& pose, const McuPoseAtImu& reference);
     static double unwrapTo(double angle, double prev, double& corr);
 
-    // 状态
-    mutable std::mutex mtx_;    // 保护输出与内部状态
-    Output out_;
-    double imu_weight_ = 1.0;         // 直接控制的 IMU 数据信任权重
-    double pos_corr_kp_eff_ = 1.0;    // 有效位置校正增益（÷ imu_weight）
-    double diff_lp_alpha_eff_ = 0.02; // 有效互补滤波低通系数（÷ imu_weight）
-    double bias_kp_still_eff_ = 0.5;  // 有效 bias 修正增益-静止（÷ imu_weight）
-    double bias_kp_moving_eff_ = 0.05;// 有效 bias 修正增益-运动（÷ imu_weight）
-    double yaw_pos_ = 0.0;            // yaw 关节位置（积分+校正，多圈）
-    double yaw_rate_ = 0.0;
-    double yaw_rate_proj_ = 0.0;      // gy·sin p + gz·cos p（投影，供静止判定/调试）
-    double diff_lp_ = 0.0;            // 低通(yaw_rate_proj − yaw_omega − chassis_imu_omega)（gyro 偏置）
-    double yaw_omega_last_ = 0.0;     // 最近 MCU yaw_omega（直接测量，低频基准）
-    double chassis_imu_omega_ = 0.0;  // 最近 MCU chassis_imu_omega（底盘 yaw 角速度）
-    double pitch_joint_ = 0.0;        // 最近 MCU pitch（实时）
-    double chassis_pitch_ = 0.0;      // 反解底盘 pitch/roll（MCU 更新时刷新）
-    double chassis_roll_ = 0.0;
-    double bias_ = 0.0;               // imu_yaw_unw − yaw_pos − chassis_yaw（持续修正）
-    bool   bias_init_ = false;
-    double imu_yaw_unwrapped_ = 0.0;
-    double imu_yaw_corr_ = 0.0;       // imu yaw 解卷绕累计修正
-    double chassis_yaw_unwrapped_ = 0.0;  // 反解底盘 yaw（解卷绕，供输出/差分基准）
-    double chassis_yaw_corr_ = 0.0;   // 反解底盘 yaw 解卷绕累计修正
-    double chassis_imu_yaw_unw_ = 0.0;    // 底盘 IMU yaw（解卷绕，bias 修正观测）
-    double chassis_imu_yaw_corr_ = 0.0;   // 底盘 IMU yaw 解卷绕累计修正
+    mutable std::mutex mtx_;
+    struct McuPrimaryState {
+        McuPrimaryOutput out_;
+        std::optional<McuPoseAtImu> mcu_at_imu_;
+        std::chrono::steady_clock::time_point last_mcu_sampled_at_;
+        double yaw_pos_ = 0.0;
+        double yaw_rate_ = 0.0;
+        double yaw_omega_last_ = 0.0;
+        double chassis_imu_omega_ = 0.0;
+        double pitch_joint_ = 0.0;
+        double chassis_pitch_ = 0.0;
+        double chassis_roll_ = 0.0;
+        double bias_ = 0.0;
+        bool bias_init_ = false;
+        double imu_yaw_unwrapped_ = 0.0;
+        double imu_yaw_corr_ = 0.0;
+        double chassis_yaw_unwrapped_ = 0.0;
+        double chassis_imu_yaw_unw_ = 0.0;
+        double chassis_imu_yaw_corr_ = 0.0;
+        double yaw_angle_last_ = 0.0;
+        bool have_yaw_angle_ = false;
+        double last_imu_t_ = -1.0;
+        double last_mcu_t_ = -1.0;
+        double last_euler_yaw_ = 0.0;
+        double last_euler_pitch_ = 0.0;
+        double last_euler_roll_ = 0.0;
+        double last_gx_ = 0.0, last_gy_ = 0.0, last_gz_ = 0.0;
+        std::chrono::steady_clock::time_point last_imu_sampled_at_{};
+    } mcu_primary_;
 
-    double yaw_angle_last_ = 0.0;     // 最近 MCU yaw_angle（多圈绝对）
-    bool   have_yaw_angle_ = false;
-    bool   pos_init_from_mcu_ = false;    // 已用 MCU yaw_angle 初始化位置基准
-
-    double last_imu_t_ = -1.0;        // 上次 IMU 包本地时间（积分用）
-    double last_euler_yaw_ = 0.0;     // 最近 IMU 欧拉角缓存（onMcu 反解用）
-    double last_euler_pitch_ = 0.0;
-    double last_euler_roll_ = 0.0;
-
-    // 位置级校正基值增益（1/s）：误差以 exp(-Kp·t) 衰减，Kp=1 → 时间常数 1s
-    static constexpr double POS_CORR_KP = 1.0;
-    // 互补滤波低通基值系数（@1kHz 输入）：alpha=0.02 → 时间常数 ~50ms（截止 ~3Hz），
-    // 底盘 yaw 运动通常低频，被低通项吸收；高频瞬态保留 gyro 投影
-    static constexpr double DIFF_LP_ALPHA = 0.02;
-    // bias 修正基值增益：静止时快速（0.5/次 MCU 更新），运动时缓慢（0.05/次）
-    static constexpr double BIAS_KP_STILL = 0.5;
-    static constexpr double BIAS_KP_MOVING = 0.05;
-    // 静止判定阈值 (rad/s)
-    static constexpr double STILL_RATE = 0.05;
+    static constexpr double IMU_CORRECTION_CUTOFF_HZ = 0.5;
 };
-
 
 } // namespace tcs
 #endif // TCS_FUSION_FILTER_H

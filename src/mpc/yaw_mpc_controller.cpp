@@ -1,106 +1,84 @@
 #include "tcs/mpc/yaw_mpc_controller.h"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace tcs {
 
 YawMpcController::YawMpcController(RobotCommunication* comm, double dt_control, int N,
-                                   double J, double tau_c, double b, double tau_d,
-                                   double max_torque, double max_torque_rate,
-                                   double Q, double R, double Rd, int max_iter,
-                                   double integral_gain, double smooth_eps,
-                                   double feedback_delay_s, double velocity_residual_scale)
-    : comm_(comm), dt_(dt_control), N_(N), integral_gain_(integral_gain),
-      feedback_delay_(feedback_delay_s),
-      // 与实车脚本一致：MPC 的 dt_sim = dt_control（每个控制周期一个仿真子步）
-      mpc_(dt_control, dt_control, J, tau_c, b, tau_d,
-           max_torque, max_torque_rate, N, Q, R, Rd, max_iter, smooth_eps,
-           velocity_residual_scale)
-{}
+    double max_torque, double max_torque_rate, double Q, double R, double Rd, int max_iter,
+    double integral_gain, double smooth_eps, const MPCController::Parameters& parameters)
+    : comm_(comm), dt_(dt_control), N_(N),
+      mpc_(dt_control, N, max_torque, max_torque_rate, Q, R, Rd, max_iter,
+           smooth_eps, integral_gain, parameters) {}
 
-// 单目标 step：目标延迟缓冲（最多 N 个，延迟 dt*N）后求解
+// 单目标模式维护最近 N 个目标，预测窗口依次使用这些历史目标。
 YawMpcController::Result YawMpcController::step(double target_yaw, bool integral_enable) {
     target_buf_.push_back(target_yaw);
-    while (target_buf_.size() > static_cast<size_t>(N_)) target_buf_.pop_front();
+    while (target_buf_.size() > static_cast<std::size_t>(N_)) target_buf_.pop_front();
     return solve(integral_enable);
 }
 
-// 整序列 step：直接用传入序列替换自身 target_buf_
-// （取前 N_ 个；不足 N_ 个时用最后一个值填充到 N_ 个），后续处理相同
-YawMpcController::Result YawMpcController::step(const std::vector<double>& target_buf,
-                                               bool integral_enable) {
-    target_buf_.clear();
-    size_t n = target_buf.size();
-    double last_val = (n > 0) ? target_buf.back() : 0.0;
-    size_t count = std::min<size_t>(n, static_cast<size_t>(N_));
-    for (size_t i = 0; i < count; ++i) target_buf_.push_back(target_buf[i]);
-    while (target_buf_.size() < static_cast<size_t>(N_)) target_buf_.push_back(last_val);
+YawMpcController::Result YawMpcController::step(const std::vector<double>& target_buf, bool integral_enable) {
+    if (target_buf.empty()) throw std::invalid_argument("头部目标序列不能为空");
+    target_buf_.assign(target_buf.begin(), target_buf.begin()+std::min(target_buf.size(), static_cast<std::size_t>(N_)));
+    while (target_buf_.size() < static_cast<std::size_t>(N_)) target_buf_.push_back(target_buf_.back());
     return solve(integral_enable);
 }
 
-// 公共求解：读融合状态 + 构造参考序列 + MPC 求解（不发送）
+std::vector<double> YawMpcController::jointReference(
+    const std::vector<double>& world_reference, const YawChassisFusion::StrictPose& pose,
+    double chassis_rate, double measured_yaw, double dt, double chassis_acceleration) {
+    if (!pose.mcu_at_imu || !std::isfinite(chassis_rate) || !std::isfinite(measured_yaw) ||
+        !std::isfinite(dt) || dt <= 0 || !std::isfinite(pose.chassis_yaw) || !std::isfinite(chassis_acceleration))
+        throw std::invalid_argument("头部参考转换需要有效姿态、角速度和控制周期");
+    std::vector<double> reference;
+    reference.reserve(world_reference.size());
+    double previous = measured_yaw;
+    for (std::size_t i = 0; i < world_reference.size(); ++i) {
+        if (!std::isfinite(world_reference[i])) throw std::invalid_argument("世界参考角必须有限");
+        const double time = (i+1)*dt;
+        const double head_target = world_reference[i]-pose.chassis_yaw -
+            time*chassis_rate-.5*chassis_acceleration*time*time;
+        previous += std::remainder(head_target-previous, 2*M_PI);
+        reference.push_back(previous);
+    }
+    return reference;
+}
+
 YawMpcController::Result YawMpcController::solve(bool integral_enable) {
-    Result r;
-    if (!comm_) return r;
+    Result result;
+    if (!comm_) return result;
+    const auto motor = comm_->getFused();
+    const auto imu = comm_->getStrictPose();
+    if (!motor.valid || !imu.imu_valid || !imu.mcu_at_imu) return result;
+    const auto now = std::chrono::steady_clock::now();
+    const auto state = mpc_.observe(motor, imu, now, integral_enable);
 
-    // ---- 1. 读取融合状态 ----
-    auto fused = comm_->getFused();
-    if (!fused.valid) return r;   // 融合未就绪
-
-    // 底盘角速度（MCU 原始数据；参考序列外推用）
-    double chassis_imu_omega = 0.0;
-    {
-        auto data = comm_->getLatestData();
-        if (data.mcu_valid) chassis_imu_omega = data.mcu_packet.chassis_imu_omega;
-    }
-
-    // 将关节和世界系方向外推到同一估计时刻，供初始状态和参考转换共同使用。
-    const auto estimated = feedback_delay_.predict(
-        fused.yaw_pos, fused.yaw_rate, fused.imu_yaw_unwrapped, chassis_imu_omega);
-    const double theta = estimated.theta;
-    const double omega = estimated.omega;
-    const double theta_imu = estimated.imu_yaw;
-
-    r.delayed_target = target_buf_.front();
-
-    // ---- 2. 参考序列（与实车 Python 逻辑一致）----
-    // ref[i] = 延迟目标[i] − ((theta_imu − theta) + (i+1)·dt·chassis_imu_omega)
-    std::vector<double> ref;
-    ref.reserve(N_);
-    for (size_t i = 0; i < target_buf_.size(); ++i) {
-        ref.push_back(target_buf_[i] -
-                      ((theta_imu - theta) + (i + 1) * dt_ * chassis_imu_omega));
-    }
-    while (ref.size() < static_cast<size_t>(N_)) ref.push_back(ref.back());
-
-    // ---- 3. MPC 求解（返回发送所需值 + 参考/预测序列，不发送）----
-    auto mres = mpc_.step(theta, omega, ref);
-    r.yaw_target_angle    = mres.theta;
-    r.yaw_target_velocity = mres.omega;
-    r.yaw_torque          = mres.torque;
-    r.ref_sequence        = mpc_.lastRef();     // 本次参考（目标）序列（N 个）
-    r.pred_sequence       = mpc_.lastPred();    // 本次预测位置序列（N 个，不含当前）
-
-    // ---- 4. 积分补偿 ----
-    // 上一步预测的第一步后位置（mres.theta）vs 这一步实际角度（theta）
-    if (integral_enable) {
-        // 第一次 step 无上一步预测，不计算积分增量
-        if (has_prev_pred_) {
-            integral_ += integral_gain_ * (prev_pred_pos_ - theta);
-        }
-        prev_pred_pos_ = mres.theta;
-        has_prev_pred_ = true;
-        // yaw_torque += 积分值后限位到最大力矩范围内再返回
-        r.yaw_torque = std::clamp(mres.torque + integral_,
-                                  -mpc_.maxTorque(), mpc_.maxTorque());
-    } else {
-        // 未启用：积分值清空为 0，yaw_torque 保持 MPC 结果
-        integral_ = 0.0;
-        prev_pred_pos_ = mres.theta;
-        has_prev_pred_ = true;
-    }
-
-    return r;
+    // 将 IMU 时刻的底盘姿态外推到当前求解时刻，再构造未来头部参考。
+    auto pose = imu;
+    const double chassis_rate = motor.chassis_imu_omega + state.chassis_acceleration *
+        std::chrono::duration<double>(now-motor.received_at).count();
+    const double age = std::chrono::duration<double>(now-imu.imu_received_at).count();
+    pose.chassis_yaw += chassis_rate*age-.5*state.chassis_acceleration*age*age;
+    // 历史目标未填满预测窗口时，延续最近目标补足未来参考。
+    std::vector<double> world_reference(target_buf_.begin(), target_buf_.end());
+    while (world_reference.size() < static_cast<std::size_t>(N_)) world_reference.push_back(world_reference.back());
+    auto reference = jointReference(world_reference,
+        pose, chassis_rate, state.motion[2]+state.heading_bias, dt_, state.chassis_acceleration);
+    for (auto& value : reference) value -= state.heading_bias;
+    const auto prediction = actuation_enabled_ ? mpc_.step(state, reference) : mpc_.zeroCommand(state);
+    result.valid = true;
+    result.yaw_torque = prediction.torque;
+    result.yaw_target_angle = prediction.next[0];
+    result.yaw_target_velocity = prediction.next[1];
+    result.pitch_correction = imu.pitch_correction;
+    result.delayed_target = target_buf_.front();
+    result.ref_sequence = std::move(reference);
+    result.pred_sequence = prediction.head_prediction;
+    integral_ = -state.disturbance;
+    return result;
 }
 
 } // namespace tcs

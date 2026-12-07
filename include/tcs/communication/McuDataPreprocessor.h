@@ -13,13 +13,14 @@ namespace tcs {
 // ============================================================================
 class McuDataPreprocessor {
 public:
+    static constexpr float RECV_YAW_OMEGA_OFFSET = 0.05f; // 编码器角速度零点修正，rad/s
 
     // ── 线性映射参数（默认值为当前标定值）──
     struct LinearParams {
-        double send_pitch_scale  =  20.523245;   // imu_euler_pitch → pitch_target_angle
-        double send_pitch_offset =   0.475049;
-        double recv_pitch_scale  =   1.122635;   // mcu_pitch_angle → imu_euler_pitch
-        double recv_pitch_offset =  -0.170755;
+        double send_pitch_scale  = 23.892378; // pitch 关节角 → 电控目标
+        double send_pitch_offset = 28.887766;
+        double recv_pitch_scale  = 0.043528;  // 电控 pitch 测量 → pitch 关节角
+        double recv_pitch_offset = -1.200446;
     };
 
     // 构造时传入线性映射参数（默认使用当前标定值）

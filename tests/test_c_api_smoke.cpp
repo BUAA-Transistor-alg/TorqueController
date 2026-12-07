@@ -102,20 +102,24 @@ int main() {
     // ── 3. C ABI 纯 MPC 求解器（无通信）──
     {
         const int kN = 20;
+        const auto parameters = tcs_two_inertia_default_params();
         TcsMpcControllerHandle_C h = tcs_mpc_controller_create(
-            /*dt_control=*/0.01, /*dt_sim=*/0.01,
-            /*J=*/0.016541, /*tau_c=*/0.097297, /*b=*/0.032100, /*tau_d=*/0.0,
+            /*dt_control=*/0.01,
             /*max_torque=*/1.0, /*max_torque_rate=*/40.0,
             /*N=*/kN, /*Q=*/5.0, /*R=*/0.01, /*Rd=*/0.1, /*max_iter=*/30,
-            /*smooth_eps=*/1e-6);
+            /*smooth_eps=*/1e-4, &parameters);
         check(h != nullptr, "tcs_mpc_controller_create() 返回非 NULL");
 
         std::vector<double> ref(kN, 0.5);
-        TcsMpcStepResult_C r = tcs_mpc_controller_step(h, /*theta=*/0.0, /*omega=*/0.0,
+        TcsMpcState_C state{};
+        state.time_ns = 1000000000;
+        TcsMpcStepResult_C r = tcs_mpc_controller_step(h, &state,
                                                        ref.data(), static_cast<int>(ref.size()));
         check(isFinite(r.torque) && isFinite(r.theta) && isFinite(r.omega),
               "tcs_mpc_controller_step() 输出有限");
         check(std::fabs(r.torque) <= 1.0 + 1e-9, "求解出力矩在 ±max_torque 内");
+        check(std::fabs(r.torque) <= 0.4 + 1e-9, "首个力矩满足变化率约束");
+        tcs_mpc_controller_command_sent(h, r.torque, state.time_ns + 5000000);
 
         std::vector<double> out_ref(kN, 0.0), out_pred(kN, 0.0);
         const int n_ref = tcs_mpc_controller_get_last_ref(h, out_ref.data(), kN);
@@ -160,7 +164,6 @@ int main() {
     // ── 5. C++ 高层封装 tcs::RobotController（含后台线程）──
     {
         tcs::RobotController rc(/*dt_control=*/0.01, /*N=*/20,
-                               /*J=*/0.016541, /*tau_c=*/0.097297, /*b=*/0.032100, /*tau_d=*/0.0,
                                /*max_torque=*/1.0, /*max_torque_rate=*/40.0,
                                /*Q=*/5.0, /*R=*/0.01, /*Rd=*/0.1, /*max_iter=*/30,
                                /*integral_gain=*/0.01, /*mpc_loop_period=*/0.01,

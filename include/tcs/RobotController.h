@@ -52,28 +52,8 @@ public:
         std::optional<ImuReceiveSample> diagnostic_sample;
     };
 
-    // FusionFilter 输出（YawChassisFusion::Output）
-    struct FusedData {
-        bool   valid = false;
-        double yaw_pos = 0.0;           // yaw 关节解卷绕位置（多圈）
-        double yaw_rate = 0.0;          // yaw 关节速度（高频）
-        double chassis_yaw = 0.0;       // 底盘 world 系 yaw（解卷绕）
-        double chassis_pitch = 0.0;
-        double chassis_roll = 0.0;
-        double imu_yaw_unwrapped = 0.0;
-    };
-
-    // 严格反解数据包（独立输出，非 FusedData 子包）：
-    // 所有角度 wrap 到 (-π, π]；始终有效，缺失数据以 0 参与；
-    // 保证 R_imu = R_chassis·Rz(yaw_pos)·Rx(pitch_angle) 恒成立
-    struct StrictPose {
-        double imu_euler_yaw = 0.0, imu_euler_pitch = 0.0, imu_euler_roll = 0.0;
-        double yaw_pos = 0.0;       // 反解所用的 yaw_pos（wrap 后）
-        double pitch_angle = 0.0;   // 反解所用的 pitch_angle（wrap 后）
-        double chassis_yaw = 0.0;   // 严格反解结果（wrap 后）
-        double chassis_pitch = 0.0;
-        double chassis_roll = 0.0;
-    };
+    using FusedData = YawChassisFusion::McuPrimaryOutput;
+    using StrictPose = YawChassisFusion::StrictPose;
 
     // MPC 状态
     struct MpcData {
@@ -83,11 +63,11 @@ public:
         double yaw_target_velocity = 0.0;   // 最新预测速度
         double yaw_torque = 0.0;            // 最新控制力矩
         double delayed_target = 0.0;        // 当前参考（延迟 dt*N 步的目标）
-        double integral = 0.0;              // 当前积分值（积分补偿累积量）
+        double integral = 0.0;              // 所估计附加扰动力矩的相反数
         double loop_fps = 0.0;              // McuMpcController 后台 loop 真实帧率（帧/秒）
         uint64_t ticks_since_set = 0;       // 距上一次 mcu_mpc_.set() 已过去的后台 loop 次数（loop 每循环一次 +1）
-        std::vector<double> ref_sequence;   // 最新一次运算的目标位置序列（N 个）
-        std::vector<double> pred_sequence;  // 最新一次运算的预测位置序列（N 个，不含当前）
+        std::vector<double> ref_sequence;   // 头部关节目标位置序列（N 个）
+        std::vector<double> pred_sequence;  // 头部预测位置序列（N 个，不含当前）
     };
 
     // 统一状态：按来源分组
@@ -96,7 +76,7 @@ public:
         ImuData  imu;
         FusedData fused;
         MpcData  mpc;
-        StrictPose strict;   // 严格反解数据包（独立）
+        StrictPose strict;   // 底盘姿态与关节角联合优化结果
     };
 
     // 控制模式：单目标（默认）/ 序列
@@ -104,24 +84,21 @@ public:
     enum class Mode { SINGLE = 0, SEQUENCE = 1 };
 
     // 建立通信 + MPC 控制封装（dt_control 控制周期、N 预测步数、MPC 参数；
-    // integral_gain：yaw 力矩积分补偿比例系数（必须传参）；
+    // integral_gain：附加扰动力矩估计的过程噪声尺度（必须传参）；
     // mpc_loop_period：McuMpcController 后台 loop 周期（秒，必须传参，无默认值）；
     // mcu_linear_params：MCU 数据线性映射标定参数（默认构造为当前标定值）；
     // sequence_mode=true 选择序列模式；
-    // smooth_eps：位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，默认 1e-6）
-    // feedback_delay_s：融合反馈整体滞后的估计秒数，默认 0 关闭恒速外推
-    // velocity_residual_scale：角速度残差系数，默认 0 关闭，代价权重为该系数的平方
+    // smooth_eps：位置误差平滑常数 a（代价 = Q*sqrt(err²+a)，默认 1e-4）
+    // parameters：双惯量辨识参数、头部速度与弹性传动代价权重。
     RobotController(double dt_control, int N,
-                    double J, double tau_c, double b, double tau_d,
                     double max_torque, double max_torque_rate,
                     double Q, double R, double Rd, int max_iter,
                     double integral_gain,
                     double mpc_loop_period,
                     const McuDataPreprocessor::LinearParams& mcu_linear_params,
                     bool sequence_mode = false,
-                    double smooth_eps = 1e-6,
-                    double feedback_delay_s = 0.0,
-                    double velocity_residual_scale = 0.0);
+                    double smooth_eps = 1e-4,
+                    const MPCController::Parameters& parameters = MPCController::defaultParameters());
     ~RobotController();
 
     // 统一获取：mcu/imu 原始 + 融合输出 + mpc 状态（含参考/预测序列与积分值）
@@ -141,7 +118,7 @@ public:
     void setImuRecordingEnabled(bool enabled);
     ImuReceiveBatch takeImuRecords();
 
-    /// 设置单目标参考及积分补偿开关；后台线程按 mpc_loop_period 求解并发送。
+    /// 设置单目标参考及附加扰动估计开关；后台线程按 mpc_loop_period 求解并发送。
     /// frame_id、plan_id 必须同时提供或同时省略；编号与本次参考共同保存。
     /// 序列模式下调用本接口抛出 std::runtime_error。
     void set(bool auto_aim_enable, bool yaw_torque_only_mode, double target_yaw,
@@ -149,7 +126,7 @@ public:
              std::optional<std::uint64_t> frame_id = std::nullopt,
              std::optional<std::uint64_t> plan_id = std::nullopt);
 
-    /// 设置参考序列及积分补偿开关，转发到 McuMpcController。
+    /// 设置参考序列及附加扰动估计开关，转发到 McuMpcController。
     /// frame_id、plan_id 必须同时提供或同时省略；编号与本次序列共同保存。
     /// 单目标模式下调用本接口抛出 std::runtime_error。
     void set(bool auto_aim_enable, bool yaw_torque_only_mode,

@@ -3,12 +3,11 @@ pygame_control_mpc_sim.py — pygame 鼠标控制 yaw 的 MPC 仿真程序（不
 
 - 与 pygame_control_mpc.py 参数一致、目标输入方式一致（但只取 yaw 轴）：
   鼠标水平移动控制 yaw 目标（点击锁定持续捕获；TAB 切换相对/绝对模式）。
-- 不输出到实车：使用一个与辨识参数完全相同的仿真环境（Python 端实现，
-  显式欧拉 + tanh 软符号摩擦力模型，与 C++ tcs::MPCController 内部动力学一致），
+- 不输出到实车：使用最新双惯量辨识参数，通过 SciPy 独立积分机械方程，
   每帧调用 C API（tcs_mpc_controller_*）包装的 TcsMPCController 求解器（libtcs_robot_comm_c.so）
   求解第一步控制力矩，施加到仿真环境推进一个控制周期（dt=0.01s）。
 - 目标延迟 dt*N（默认 0.2s）与参考序列构造语义与实车 C++ 逻辑一致
-  （无底盘 IMU 修正项：theta_imu == theta，chassis_imu_omega == 0）。
+  底盘在仿真中保持静止，参考序列采用头部关节坐标。
 - 绘制：上方 yaw 角度视图 + 右上 MPC 预测时域图（参考 vs 预测），
   下方 Angle / Angular Velocity / Torque 滚动波形。
 
@@ -20,6 +19,7 @@ pygame_control_mpc_sim.py — pygame 鼠标控制 yaw 的 MPC 仿真程序（不
 import sys, os, math, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from torque_controller import TcsMPCController
+from scipy.integrate import solve_ivp
 
 import pygame
 from pygame.locals import *
@@ -49,12 +49,6 @@ REFINE_N  = 1000
 DELAY_TIME = 0.2        # 秒
 MPC_PRED_N = int(DELAY_TIME / DT_CTRL)
 
-# ================== 辨识参数 (params/1/Identified_parameters.txt) ==================
-J       = 0.024986
-TAU_C   = 0.122514
-B_FRIC  = 0.025648
-TAU_D   = 0.0            # tau_d 设为 0
-
 # ================== 约束 ==================
 MAX_TORQUE      = 1.0    # 最大力矩 (N·m)
 MAX_TORQUE_RATE = 40.0   # 最大力矩变化率 (N·m/s)
@@ -62,7 +56,7 @@ MAX_TORQUE_RATE = 40.0   # 最大力矩变化率 (N·m/s)
 # ================== MPC 目标函数 ==================
 # 位置跟踪误差: 平滑绝对值 sqrt(err²+a)（a 很小正数，err≈0 附近连续可导，
 # 大误差近似 |err|，不再按平方放大）；控制量与力矩变化率仍为均方误差
-ABS_SMOOTH_EPS  = 1e-6
+ABS_SMOOTH_EPS  = 1e-4
 
 # ================== 波形图参数（与 pygame_control_mpc.py 一致）==================
 WAVE_LEFT   = 80
@@ -97,18 +91,21 @@ def busy_wait_until(target_s):
 
 
 # ============================================================================
-# 仿真环境（Python 端，与 C++ tcs::MPCController 内部动力学完全一致）
+# 仿真环境：独立积分电机、头部与弹性传动的机械方程。
 # ============================================================================
-def sim_step(theta, omega, tau, dt=DT_CTRL):
-    """显式欧拉推进一个 dt：
-        J*dω/dt = τ - τ_c*tanh(λ·ω) - b·ω + τ_d，λ=100
-    （与 C++ tcs::MPCController::dynamicsStep 相同，不对速度做截断）"""
-    tau_f = -math.tanh(100.0 * omega) * TAU_C - B_FRIC * omega
-    tau_net = tau + tau_f + TAU_D
-    alpha = tau_net / J
-    omega_new = omega + alpha * dt
-    theta_new = theta + omega_new * dt
-    return theta_new, omega_new
+def sim_step(motion, submitted, start, parameters, dt=DT_CTRL):
+    """施加带输入延迟的实际力矩，推进四维机械状态。"""
+    p = parameters
+    def equation(at, x):
+        torque = next((u for stamp, u in reversed(submitted) if stamp + p.input_delay <= at), 0.0)
+        belt = p.stiffness * (x[0] - x[2]) + p.damping * (x[1] - x[3])
+        return [x[1], (torque + p.constant_torque - belt - p.motor_viscous * x[1] -
+                       p.motor_coulomb * math.tanh(100 * x[1])) / p.motor_inertia,
+                x[3], (belt - p.head_viscous * x[3] - p.head_coulomb * math.tanh(100 * x[3])) / p.head_inertia]
+    result = solve_ivp(equation, (start, start + dt), motion, max_step=0.00005, rtol=1e-8, atol=1e-10)
+    if not result.success:
+        raise RuntimeError(result.message)
+    return result.y[:, -1]
 
 
 def wrap_target_near(target, theta):
@@ -328,10 +325,9 @@ def main():
 
     # ── MPC 求解器（C API tcs_mpc_controller_* 包装的 TcsMPCController，参数与实车一致）──
     mpc = TcsMPCController(
-        dt_control=DT_CTRL, dt_sim=DT_CTRL, N=MPC_PRED_N,
-        J=J, tau_c=TAU_C, b=B_FRIC, tau_d=TAU_D,
+        dt_control=DT_CTRL, N=MPC_PRED_N,
         max_torque=MAX_TORQUE, max_torque_rate=MAX_TORQUE_RATE,
-        Q=5.0, R=0.01, Rd=0.1, max_iter=30,
+        Q=5.0, R=0.05, Rd=0.1, max_iter=30,
         smooth_eps=ABS_SMOOTH_EPS,
     )
 
@@ -346,6 +342,9 @@ def main():
     # ── 仿真状态（初始静止）──
     theta = 0.0
     omega = 0.0
+    motion = [0.0] * 4
+    simulation_time = 1.0
+    submitted = deque()
 
     # ── 目标（相对当前 yaw，连续多圈；延迟参考序列在本脚本内维护）──
     target_yaw = 0.0
@@ -427,12 +426,20 @@ def main():
         delayed_target = ref[0]
 
         # ── MPC 求解（C API tcs_mpc_controller_* 包装的 TcsMPCController）──
-        res = mpc.step(theta, omega, ref)
+        solve_started = time.perf_counter()
+        res = mpc.step(motion, ref, simulation_time)
+        submitted_at = simulation_time + time.perf_counter() - solve_started
+        mpc.command_sent(res.torque, submitted_at)
+        submitted.append((submitted_at, res.torque))
         ref_seq = mpc.get_last_ref()
         pred_seq = mpc.get_last_pred()
 
         # ── 仿真推进一个控制周期（施加第一步控制力矩）──
-        theta, omega = sim_step(theta, omega, res.torque)
+        motion = sim_step(motion, submitted, simulation_time, mpc.parameters)
+        simulation_time += DT_CTRL
+        theta, omega = motion[2], motion[3]
+        while len(submitted) > 1 and submitted[1][0] < simulation_time - 0.5:
+            submitted.popleft()
 
         # ── 波形历史（目标角度 = 延迟后的输入目标；目标速度 = mpc 解算值）──
         hist_delayed_target.push(delayed_target)

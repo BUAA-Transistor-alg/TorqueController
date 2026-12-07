@@ -22,7 +22,8 @@ C API 头文件: ``include/tcs/c_api/RobotCommunicationC.h``（纯 C ABI，符�
 
     from torque_controller import TcsMPCController
     mpc = TcsMPCController(dt_control=0.01, N=20)
-    r = mpc.step(theta=0.0, omega=0.0, theta_ref=[0.5] * 20)
+    r = mpc.step(motion=[0.0] * 4, theta_ref=[0.5] * 20, time_s=1.0)
+    mpc.command_sent(r.torque, time_s=1.0)
 
 运行环境:
   * 先构建动态库: ``cmake -S . -B build && cmake --build build``
@@ -34,6 +35,7 @@ C API 头文件: ``include/tcs/c_api/RobotCommunicationC.h``（纯 C ABI，符�
 from torque_controller._bridge import (
     TcsRobotCommunication,
     TcsMPCController,
+    TcsTwoInertiaParams,
     TcsYawMpcController,
     TcsMcuMpcController,
     TcsRobotLatestData,

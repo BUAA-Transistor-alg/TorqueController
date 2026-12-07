@@ -83,7 +83,7 @@ public:
         std::optional<McuReceiveSample> mcu_sample;
     };
 
-    // 融合权重使用 YawChassisFusion 构造默认值（imu_weight=1.0）
+    // MCU 编码器提供实时反馈，头部 IMU 修正底盘姿态。
     // mcu_linear_params：MCU 数据线性映射标定参数（默认使用当前标定值）
     explicit RobotCommunication(const McuDataPreprocessor::LinearParams& mcu_linear_params = McuDataPreprocessor::LinearParams{})
         : preprocessor_(mcu_linear_params)
@@ -174,10 +174,13 @@ public:
         imu_serial_.stopWorker();
     }
 
-    // 融合输出：高频 yaw 关节解卷绕位置/速度 + 底盘 world 系姿态
-    // （IMU 高频积分 + MCU yaw 绝对位置校正，线程安全）
-    YawChassisFusion::Output getFused() const {
-        return fusion_.output();
+    // MCU 主导的实时编码器反馈与底盘姿态。
+    YawChassisFusion::McuPrimaryOutput getFused() const {
+        return fusion_.mcuPrimaryOutput();
+    }
+
+    double imuYawUnwrapped() const {
+        return fusion_.imuYawUnwrapped();
     }
 
     // 重新锚定 imu_yaw_unwrapped 到与 yaw_pos 夹角最近的圈内（线程安全）
@@ -185,7 +188,7 @@ public:
         fusion_.reanchorImuYaw();
     }
 
-    // 严格反解数据包（独立输出；始终有效，缺失数据以 0 参与，角度 wrap 到 (-π, π]）
+    // 联合姿态数据包；mcu_at_imu 表示参考就绪，欧拉角 wrap 到 (-π, π]。
     YawChassisFusion::StrictPose getStrictPose() const {
         return fusion_.strictPose();
     }
@@ -221,7 +224,7 @@ private:
             if (imu_recording_enabled_) appendImuSampleLocked(*latest_imu_sample_);
         }
         fusion_.onImu(processed.euler_yaw, processed.euler_pitch, processed.euler_roll,
-                      processed.gx, processed.gy, processed.gz);
+                      processed.gx, processed.gy, processed.gz, received_at);
     }
 
     void onMcuReceive(const mcu::ReceivePacket& packet) {
@@ -237,8 +240,8 @@ private:
             if (mcu_recording_enabled_) appendMcuSampleLocked(*latest_mcu_sample_);
         }
         // 喂融合滤波器的数据同样为预处理后的（与 latest_mcu_packet_ 语义一致）
-        fusion_.onMcu(processed.yaw_angle, processed.yaw_omega, processed.pitch_angle,
-                      processed.chassis_imu_yaw, processed.chassis_imu_omega);
+        fusion_.onMcuOnTime(processed.yaw_angle, processed.yaw_omega, processed.pitch_angle,
+                            processed.chassis_imu_yaw, processed.chassis_imu_omega, received_at);
     }
 
     // ── 成员变量 ──
@@ -266,7 +269,7 @@ private:
     std::deque<McuReceiveSample> mcu_samples_;
     std::uint64_t dropped_mcu_samples_ = 0;
 
-    YawChassisFusion   fusion_;   // IMU 高频 + MCU 低频融合滤波器
+    YawChassisFusion   fusion_;   // MCU 主导位姿重建与底盘姿态联合滤波
 };
 
 

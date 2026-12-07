@@ -50,8 +50,6 @@ find_package(Ceres REQUIRED)
 # 本仓库对外暴露的唯一 include 根目录（第二级目录名不再出现在搜索路径里）
 set(TCS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-option(IS_INFANTRY_2 "启用 Infantry2 的 IMU 绕 Y 轴旋转 180 度安装补偿" OFF)
-
 # ============================================================================
 # 通信库（串口协议 + CRC + MCU 数据预处理 + yaw/底盘融合滤波器）
 # ============================================================================
@@ -67,7 +65,8 @@ add_library(tcs::communication ALIAS tcs_communication)
 set_target_properties(tcs_communication PROPERTIES OUTPUT_NAME tcs_communication)
 target_include_directories(tcs_communication PUBLIC ${TCS_INCLUDE_DIR})
 target_compile_features(tcs_communication PUBLIC cxx_std_17)
-target_link_libraries(tcs_communication PUBLIC ${TCS_UDEV_LIBRARY})
+target_link_libraries(tcs_communication PUBLIC ${TCS_UDEV_LIBRARY} ${CERES_LIBRARIES})
+target_include_directories(tcs_communication PUBLIC ${CERES_INCLUDE_DIRS})
 
 # ============================================================================
 # MPC（求解器 / yaw MPC / MCU 控制封装）
@@ -98,11 +97,6 @@ target_include_directories(tcs_robot_comm_c PUBLIC
 )
 target_compile_features(tcs_robot_comm_c PUBLIC cxx_std_17)
 target_link_libraries(tcs_robot_comm_c PUBLIC ${TCS_UDEV_LIBRARY} ${CERES_LIBRARIES})
-
-foreach(tcs_target tcs_communication tcs_robot_comm_c)
-    target_compile_definitions(${tcs_target} PUBLIC
-        IS_INFANTRY_2=$<BOOL:${IS_INFANTRY_2}>)
-endforeach()
 
 # ============================================================================
 # 示例 / 工具
@@ -169,12 +163,3 @@ find_package(Eigen3 REQUIRED)
 add_executable(tcs_test_imu_mount tests/test_imu_mount.cpp)
 target_link_libraries(tcs_test_imu_mount PRIVATE tcs::communication Eigen3::Eigen)
 add_test(NAME tcs_imu_mount COMMAND tcs_test_imu_mount)
-
-add_executable(tcs_test_feedback_delay tests/test_feedback_delay.cpp)
-target_include_directories(tcs_test_feedback_delay PRIVATE ${TCS_INCLUDE_DIR})
-target_compile_features(tcs_test_feedback_delay PRIVATE cxx_std_17)
-add_test(NAME tcs_feedback_delay COMMAND tcs_test_feedback_delay)
-
-add_executable(tcs_test_mpc_velocity_penalty tests/test_mpc_velocity_penalty.cpp)
-target_link_libraries(tcs_test_mpc_velocity_penalty PRIVATE tcs::robot_comm_c)
-add_test(NAME tcs_mpc_velocity_penalty COMMAND tcs_test_mpc_velocity_penalty)

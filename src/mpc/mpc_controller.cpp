@@ -1,188 +1,356 @@
 #include "tcs/mpc/mpc_controller.h"
 
-#include <cmath>
-#include <algorithm>
-#include <stdexcept>
 #include <ceres/ceres.h>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace tcs {
+namespace {
+using Time = std::chrono::steady_clock::time_point;
+Time after(Time time, double seconds) {
+    return time + std::chrono::duration_cast<Time::duration>(std::chrono::duration<double>(seconds));
+}
+double seconds(Time end, Time begin) { return std::chrono::duration<double>(end - begin).count(); }
+} // namespace
 
-// ------------------------------------------------------------
-// Ceres 代价函数（增量重参数化：d[0]=u[0]，d[k]=u[k]-u[k-1]）
-// 模板化 operator()：T = ceres::Jet 时由 DynamicAutoDiffCostFunction
-// 通过链式法则自动求导（动力学经 predictTrajectory 模板传播梯度）。
-// ------------------------------------------------------------
+MPCController::TwoInertiaParams::TwoInertiaParams()
+    : Parameters{
+        0.0003368463650464145, 0.00404806456542336, // 电机与头部惯量
+        5.907355477778722, 0.06573253807219884,    // 传动刚度与阻尼
+        0.0010575488909165386, 2.4270527145653777e-13, // 两侧粘滞摩擦
+        0.012772089259408804, 0.002402237953099743, // 两侧库仑摩擦
+        -0.00016393048494164894, 0.007824387982096384, // 常数力矩与输入延迟
+        0.0006896041577434441,                    // gyro 偏置初值
+        0.02, 0.05, 0.1, 0.05} {}                // 速度、相对速度、扭转权重及观测超时
+
+MPCController::Parameters MPCController::defaultParameters() {
+    return TwoInertiaParams{};
+}
+
+void MPCController::TwoInertiaParams::validate() const {
+    for (double value : {motor_inertia, head_inertia, stiffness, damping, motor_viscous, head_viscous,
+        motor_coulomb, head_coulomb, constant_torque, input_delay, initial_gyro_bias,
+        velocity_weight, relative_velocity_weight, twist_weight, observation_timeout})
+        if (!std::isfinite(value)) throw std::invalid_argument("双惯量参数必须有限");
+    if (motor_inertia <= 0 || head_inertia <= 0 || stiffness <= 0 || damping < 0 || motor_viscous < 0 ||
+        head_viscous < 0 || motor_coulomb < 0 || head_coulomb < 0 || input_delay < 0 || input_delay > .05 ||
+        velocity_weight < 0 || relative_velocity_weight < 0 || twist_weight < 0 || observation_timeout <= 0)
+        throw std::invalid_argument("双惯量惯量、刚度、摩擦、延迟或权重超出范围");
+}
+
+double MPCController::TwoInertiaParams::integrationStep() const {
+    const double fastest = std::max({(100*motor_coulomb + motor_viscous + 2*damping)/motor_inertia,
+        (100*head_coulomb + head_viscous + 2*damping)/head_inertia,
+        std::sqrt(stiffness*(1/motor_inertia + 1/head_inertia))});
+    if (!std::isfinite(fastest) || fastest <= 0) throw std::invalid_argument("双惯量积分尺度无效");
+    return std::min(.001, 1.0/fastest);
+}
+
+MPCController::MPCController(double dt, int horizon, double max_torque,
+    double max_torque_rate, double Q, double R, double Rd, int max_iter, double smooth_eps,
+    double integral_gain, const Parameters& parameters)
+    : p_(parameters), dt_(dt), max_torque_(max_torque), rate_step_(max_torque_rate*dt),
+      Q_(Q), R_(R), Rd_(Rd), smooth_eps_(smooth_eps), integral_gain_(integral_gain),
+      N_(horizon), max_iter_(max_iter) {
+    p_.validate();
+    for (double value : {dt, max_torque, max_torque_rate, Q, R, Rd, smooth_eps, integral_gain})
+        if (!std::isfinite(value)) throw std::invalid_argument("双惯量 MPC 参数必须有限");
+    if (dt <= 0 || dt > .05 || horizon < 1 || horizon > 200 || max_torque <= 0 || max_torque_rate <= 0 ||
+        Q <= 0 || R < 0 || Rd < 0 || smooth_eps <= 0 || max_iter < 1 || integral_gain < 0)
+        throw std::invalid_argument("双惯量 MPC 周期、约束或权重超出范围");
+    max_step_ = p_.integrationStep();
+    if (dt_/max_step_ > 10000) throw std::invalid_argument("双惯量模型需要过多积分子步");
+    decision_latency_ = dt_*.7;
+    previous_sequence_.assign(N_, 0);
+}
+
+void MPCController::commandSent(double torque, Time time) {
+    if (!std::isfinite(torque) || std::abs(torque) > max_torque_ + 1e-6)
+        throw std::invalid_argument("实际发送力矩超出 MPC 约束");
+    if (!commands_.empty() && time <= commands_.back().time)
+        throw std::invalid_argument("实际发送力矩时间必须递增");
+    commands_.push_back({time, torque});
+    previous_torque_ = torque;
+    while (commands_.size() > 1 && seconds(time, commands_[1].time) > .5) commands_.pop_front();
+}
+
+double MPCController::commandAt(Time time) const {
+    time = after(time, -p_.input_delay);
+    for (auto it = commands_.rbegin(); it != commands_.rend(); ++it)
+        if (it->time <= time) return it->torque;
+    return 0; // 首条提交之前的控制输入初值。
+}
+
+MPCController::Time MPCController::nextCommandEffect(Time time, Time end) const {
+    for (const auto& command : commands_) {
+        const auto effect = after(command.time, p_.input_delay);
+        if (effect > time) return std::min(effect, end);
+    }
+    return end;
+}
+
+// 状态与协方差使用相同子步传播，并在历史指令生效时刻切分积分区间。
+void MPCController::propagate(Filter& filter, Time end, bool integral_enable) const {
+    if (end < filter.time) throw std::invalid_argument("状态传播时间不能倒退");
+    while (filter.time < end) {
+        const auto finish = std::min(after(filter.time, max_step_), nextCommandEffect(filter.time, end));
+        const double h = seconds(finish, filter.time);
+        if (h <= 0) throw std::runtime_error("双惯量积分时间步长无效");
+        std::array<double, 4> motion;
+        for (int i = 0; i < 4; ++i) motion[i] = filter.x[i];
+        const auto next = p_.integrate(motion, commandAt(filter.time), integral_enable ? filter.x[6] : 0, h,
+                                      filter.chassis_acceleration);
+        Matrix f = Matrix::Zero();
+        const double sm = std::tanh(100*motion[1]), sh = std::tanh(100*motion[3]);
+        f(0, 1) = f(2, 3) = 1;
+        f(1, 0) = -p_.stiffness/p_.motor_inertia; f(1, 2) = -f(1, 0);
+        f(1, 1) = -(p_.damping+p_.motor_viscous+100*p_.motor_coulomb*(1-sm*sm))/p_.motor_inertia;
+        f(1, 3) = p_.damping/p_.motor_inertia;
+        f(3, 0) = p_.stiffness/p_.head_inertia; f(3, 2) = -f(3, 0);
+        f(3, 1) = p_.damping/p_.head_inertia;
+        f(3, 3) = -(p_.damping+p_.head_viscous+100*p_.head_coulomb*(1-sh*sh))/p_.head_inertia;
+        if (integral_enable) f(1, 6) = 1/p_.motor_inertia;
+        const Matrix a = f*h, a2 = a*a;
+        const Matrix transition = Matrix::Identity()+a+a2/2+a2*a/6+a2*a2/24;
+        Matrix noise = Matrix::Zero();
+        noise(1, 1) = 100; noise(3, 3) = 100;
+        noise(4, 4) = 2.5e-7; noise(5, 5) = 1e-8;
+        noise(6, 6) = integral_enable ? integral_gain_*integral_gain_ : 0;
+        filter.covariance = transition*filter.covariance*transition.transpose()+noise*h;
+        filter.covariance = (filter.covariance+filter.covariance.transpose()).eval()/2;
+        for (int i = 0; i < 4; ++i) filter.x[i] = next[i];
+        if (!integral_enable) {
+            filter.x[6] = 0;
+            filter.covariance.row(6).setZero();
+            filter.covariance.col(6).setZero();
+        }
+        filter.time = finish;
+    }
+    if (!filter.x.allFinite() || !filter.covariance.allFinite())
+        throw std::runtime_error("双惯量状态估计出现非有限值");
+}
+
+void MPCController::correct(Filter& filter, const Measurement& observation) const {
+    if (observation.motor) {
+        const double elapsed = seconds(observation.time, filter.chassis_time);
+        if (elapsed > 0) {
+            const double alpha = -std::expm1(-2*M_PI*5*elapsed);
+            filter.chassis_acceleration += alpha*((observation.chassis_rate-filter.chassis_rate)/elapsed -
+                                                  filter.chassis_acceleration);
+        }
+        filter.chassis_time = observation.time;
+        filter.chassis_rate = observation.chassis_rate;
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+        Vector h = Vector::Zero();
+        h[observation.motor ? channel : channel+2] = 1;
+        if (!observation.motor) h[channel+4] = 1;
+        const double sigma = observation.motor ? (channel == 0 ? .0003 : .08) : (channel == 0 ? .002 : .02);
+        double error = (channel == 0 ? observation.angle : observation.rate)-h.dot(filter.x);
+        if (channel == 0 && !observation.motor) error = std::remainder(error, 2*M_PI);
+        const double variance = (h.transpose()*filter.covariance*h)(0, 0)+sigma*sigma;
+        if (!(variance > 0)) throw std::runtime_error("双惯量观测协方差无效");
+        const Vector gain = filter.covariance*h/variance;
+        filter.x += gain*error;
+        const Matrix change = Matrix::Identity()-gain*h.transpose();
+        filter.covariance = change*filter.covariance*change.transpose()+sigma*sigma*gain*gain.transpose();
+    }
+    filter.x[6] = std::clamp(filter.x[6], -max_torque_, max_torque_);
+}
+
+MPCController::Estimate MPCController::observe(
+    const YawChassisFusion::McuPrimaryOutput& motor, const YawChassisFusion::StrictPose& imu,
+    Time time, bool integral_enable) {
+    if (!motor.valid || !imu.imu_valid || !imu.mcu_at_imu)
+        throw std::invalid_argument("双惯量观测需要就绪的 MCU 与 IMU 数据");
+    if (time < motor.received_at || time < imu.imu_received_at ||
+        seconds(time, motor.received_at) > p_.observation_timeout ||
+        seconds(time, imu.imu_received_at) > p_.observation_timeout)
+        throw std::runtime_error("双惯量观测时间超前或报文超时");
+    const double head_angle = imu.mcu_at_imu->yaw_pos +
+        std::remainder(imu.yaw_pos-imu.mcu_at_imu->yaw_pos, 2*M_PI);
+    const double head_rate = imu.gy*std::sin(imu.pitch_angle)+imu.gz*std::cos(imu.pitch_angle) -
+        motor.chassis_imu_omega*std::cos(imu.chassis_pitch)*std::cos(imu.chassis_roll);
+    for (double value : {motor.yaw_pos, motor.yaw_rate, head_angle, head_rate})
+        if (!std::isfinite(value)) throw std::invalid_argument("双惯量观测数值必须有限");
+    if (!initialized_) {
+        anchor_.time = std::min(motor.received_at, imu.imu_received_at);
+        anchor_.x << motor.yaw_pos-motor.yaw_rate*seconds(motor.received_at, anchor_.time), motor.yaw_rate,
+            head_angle-head_rate*seconds(imu.imu_received_at, anchor_.time), head_rate-p_.initial_gyro_bias,
+            0, p_.initial_gyro_bias, 0;
+        anchor_.covariance.diagonal() << 1e-6, .04, 1e-5, .04, 1e-4, 1e-6, 0;
+        anchor_.chassis_time = motor.received_at;
+        anchor_.chassis_rate = motor.chassis_imu_omega;
+        initialized_ = true;
+    }
+    // 已处理时间戳保持观测权重，异步新观测按时间排序后从窗口起点重放。
+    const auto append = [&](Time stamp, Time& last, bool is_motor, double angle, double rate) {
+        if (stamp < last) throw std::runtime_error("双惯量观测时间倒退");
+        if (stamp == last) return;
+        if (stamp < anchor_.time) throw std::runtime_error("双惯量观测超出重放窗口");
+        measurements_.push_back({stamp, is_motor, angle, rate, is_motor ? motor.chassis_imu_omega : 0});
+        last = stamp;
+    };
+    append(motor.received_at, last_motor_, true, motor.yaw_pos, motor.yaw_rate);
+    append(imu.imu_received_at, last_imu_, false, head_angle, head_rate);
+    std::stable_sort(measurements_.begin(), measurements_.end(), [](const auto& a, const auto& b) { return a.time < b.time; });
+    Filter filter = anchor_;
+    std::size_t expired = 0;
+    for (const auto& observation : measurements_) {
+        propagate(filter, observation.time, integral_enable);
+        correct(filter, observation);
+        if (seconds(time, observation.time) > .05) { anchor_ = filter; ++expired; }
+    }
+    for (std::size_t i = 0; i < expired; ++i) measurements_.pop_front();
+    propagate(filter, time, integral_enable);
+    Estimate estimate;
+    for (int i = 0; i < 4; ++i) estimate.motion[i] = filter.x[i];
+    estimate.heading_bias = filter.x[4]; estimate.gyro_bias = filter.x[5];
+    estimate.disturbance = integral_enable ? filter.x[6] : 0;
+    estimate.time = time;
+    estimate.chassis_acceleration = filter.chassis_acceleration;
+    return estimate;
+}
+
+// 预测区间同时按控制周期、输入生效时间及最大积分子步切分。
+std::vector<MPCController::Segment> MPCController::integrationPlan(Time start) const {
+    std::vector<Segment> plan;
+    const auto period = after(Time{}, dt_).time_since_epoch();
+    const auto delayed_start = after(start, p_.input_delay+decision_latency_);
+    for (int k = 0; k < N_; ++k) {
+        auto current = start+k*period;
+        const auto end = start+(k+1)*period;
+        while (current < end) {
+            const int index = current < delayed_start ? -1 : static_cast<int>((current-delayed_start)/period);
+            auto finish = std::min(end, index < 0 ? delayed_start : delayed_start+(index+1)*period);
+            if (index < 0) finish = nextCommandEffect(current, finish);
+            if (finish <= current) throw std::runtime_error("双惯量预测分段无效");
+            const int steps = static_cast<int>(std::ceil(seconds(finish, current)/max_step_));
+            const double h = seconds(finish, current)/steps;
+            const double known = index < 0 ? commandAt(current+(finish-current)/2) : 0;
+            for (int j = 0; j < steps; ++j) plan.push_back({h, index, known, j == steps-1 && finish == end});
+            current = finish;
+        }
+    }
+    return plan;
+}
+
+std::vector<std::array<double, 4>> MPCController::predict(
+    const Estimate& initial, const std::vector<double>& torque) const {
+    if (torque.size() != static_cast<std::size_t>(N_)) throw std::invalid_argument("双惯量预测力矩长度错误");
+    std::vector<std::array<double, 4>> output;
+    rollout(initial, torque, integrationPlan(initial.time), output);
+    return output;
+}
+
 class MPCCostFunctor {
 public:
-    MPCCostFunctor(const MPCController* mpc, double theta0, double omega0,
-                   const std::vector<double>& theta_ref)
-        : mpc_(mpc), theta0_(theta0), omega0_(omega0), theta_ref_(theta_ref) {}
-
-    template <typename T>
+    MPCCostFunctor(const MPCController* mpc, const MPCController::Estimate& state,
+        const std::vector<double>& reference)
+        : mpc_(mpc), state_(state), reference_(reference), plan_(mpc->integrationPlan(state.time)) {
+        const int n = mpc_->N_;
+        velocity_.resize(n); twist_.resize(n); relative_.resize(n);
+        for (int k = 0; k < n; ++k) velocity_[k] = n == 1 ? 0 :
+            (reference_[std::min(k+1, n-1)]-reference_[std::max(k-1, 0)]) /
+            ((k == 0 || k == n-1) ? mpc_->dt_ : 2*mpc_->dt_);
+        double previous = 0;
+        for (int k = 0; k < n; ++k) {
+            const double acceleration = k == 0 ? 0 : (velocity_[k]-velocity_[k-1])/mpc_->dt_;
+            const auto& p = mpc_->p_;
+            const double steady = (p.head_inertia*acceleration+p.head_viscous*velocity_[k] +
+                p.head_coulomb*std::tanh(100*velocity_[k]))/p.stiffness;
+            twist_[k] = k == 0 ? steady :
+                steady+(previous-steady)*std::exp(-p.stiffness*mpc_->dt_/std::max(p.damping, 1e-12));
+            relative_[k] = k == 0 ? 0 : (twist_[k]-previous)/mpc_->dt_;
+            previous = twist_[k];
+        }
+    }
+    template<class T>
     bool operator()(T const* const* parameters, T* residuals) const {
-        const T* d = parameters[0];
-        const int N = mpc_->N();
-
-        // 由增量 d 重建力矩序列 u（第一步相对上次实际力矩，含最大力矩硬限幅）
-        const T tau_max = T(mpc_->maxTorque());
-        std::vector<T> u(N);
-        u[0] = std::clamp(mpc_->prevTorque() + d[0], -tau_max, tau_max);
-        for (int k = 1; k < N; ++k) {
-            T u_k = u[k - 1] + d[k];
-            u[k] = std::clamp(u_k, -tau_max, tau_max);
+        std::vector<T> torque(mpc_->N_);
+        T previous = T(mpc_->previous_torque_);
+        for (int k = 0; k < mpc_->N_; ++k) {
+            previous = std::clamp(previous+parameters[0][k], T(-mpc_->max_torque_), T(mpc_->max_torque_));
+            torque[k] = previous;
         }
-
-        std::vector<T> theta_pred, omega_pred;
-        mpc_->predictTrajectory(T(theta0_), T(omega0_), u, theta_pred, omega_pred);
-
-        int idx = 0;
-        // 位置跟踪误差：平滑绝对值代价 Q * sqrt(err² + a)（a = smooth_eps 很小正数），
-        // 避免 |err| 在 0 附近不可导且对大误差不再按平方放大。
-        // 残差取 sqrt(Q) * (err² + a)^(1/4)，残差平方后恰为该代价：
-        //   [sqrt(Q) * (err²+a)^(1/4)]² = Q * sqrt(err² + a)
-        // 不归一化（多圈连续语义，theta_pred[k] 为 k+1 个控制周期后的预测，
-        // ref[k] 对应参考）
-        for (int k = 0; k < N; ++k) {
-            T err = theta_pred[k] - theta_ref_[k];
-            T smooth_abs = sqrt(sqrt(err * err + T(mpc_->smoothEps())));
-            residuals[idx++] = std::sqrt(mpc_->Q()) * smooth_abs;
-        }
-        // 控制量惩罚
-        for (int k = 0; k < N; ++k) {
-            residuals[idx++] = std::sqrt(mpc_->R()) * u[k];
-        }
-        // 抑制预测关节角速度，残差平方后的权重为系数的平方。
-        for (int k = 0; k < N; ++k) {
-            residuals[idx++] = mpc_->velocity_residual_scale_ * omega_pred[k];
-        }
-        // 力矩变化率惩罚（软约束，硬约束由 d[k] 的参数边界保证）
-        for (int k = 1; k < N; ++k) {
-            residuals[idx++] = std::sqrt(mpc_->Rd()) * d[k];
+        std::vector<std::array<T, 4>> prediction;
+        mpc_->rollout(state_, torque, plan_, prediction);
+        int index = 0;
+        for (int k = 0; k < mpc_->N_; ++k) {
+            const auto& x = prediction[k];
+            const T error = x[2]-reference_[k];
+            residuals[index++] = std::sqrt(mpc_->Q_)*sqrt(sqrt(error*error+mpc_->smooth_eps_));
+            residuals[index++] = std::sqrt(mpc_->R_)*torque[k];
+            residuals[index++] = std::sqrt(mpc_->p_.velocity_weight)*(x[3]-velocity_[k]);
+            residuals[index++] = std::sqrt(mpc_->p_.relative_velocity_weight)*(x[1]-x[3]-relative_[k]);
+            residuals[index++] = std::sqrt(mpc_->p_.twist_weight)*(x[0]-x[2]-twist_[k]);
+            residuals[index++] = std::sqrt(mpc_->Rd_)*(torque[k]-(k ? torque[k-1] : T(mpc_->previous_torque_)));
         }
         return true;
     }
-
 private:
     const MPCController* mpc_;
-    double theta0_, omega0_;
-    std::vector<double> theta_ref_;
+    MPCController::Estimate state_;
+    std::vector<double> reference_, velocity_, twist_, relative_;
+    std::vector<MPCController::Segment> plan_;
 };
 
-// ------------------------------------------------------------
-// 构造函数
-// ------------------------------------------------------------
-MPCController::MPCController(double dt_control, double dt_sim,
-                             double J, double tau_c, double b, double tau_d,
-                             double max_torque, double max_torque_rate,
-                             int N, double Q, double R, double Rd, int max_iter,
-                             double smooth_eps, double velocity_residual_scale)
-    : dt_control_(dt_control), dt_sim_(dt_sim),
-      J_(J), tau_c_(tau_c), b_(b), tau_d_(tau_d),
-      max_torque_(max_torque), max_torque_rate_(max_torque_rate),
-      N_(N), Q_(Q), R_(R), Rd_(Rd), max_iter_(max_iter),
-      smooth_eps_(smooth_eps), velocity_residual_scale_(velocity_residual_scale)
-{
-    if (!std::isfinite(velocity_residual_scale_) || velocity_residual_scale_ < 0.0) {
-        throw std::invalid_argument("velocity_residual_scale must be finite and nonnegative");
-    }
-    double ratio = dt_control_ / dt_sim_;
-    steps_per_control_ = static_cast<int>(std::round(ratio));
-    if (std::abs(steps_per_control_ * dt_sim_ - dt_control_) > 1e-9) {
-        throw std::invalid_argument("dt_control must be an integer multiple of dt_sim");
-    }
-    rate_step_ = max_torque_rate_ * dt_control_;
-    prev_u_seq_.assign(N_, 0.0);
+MPCController::Result MPCController::zeroCommand(const Estimate& state) {
+    previous_sequence_.assign(N_, 0);
+    const auto predicted = predict(state, previous_sequence_);
+    Result result;
+    result.next = predicted.front();
+    for (const auto& x : predicted) { result.head_prediction.push_back(x[2]); result.motor_prediction.push_back(x[0]); }
+    return result;
 }
 
-// ------------------------------------------------------------
-// 核心 step 方法（同步求解，返回第一步控制量）
-// ------------------------------------------------------------
-MPCController::Result MPCController::step(double theta, double omega,
-                                          const std::vector<double>& theta_ref) {
-    if (theta_ref.size() < static_cast<size_t>(N_)) {
-        throw std::invalid_argument("theta_ref length must be at least N");
-    }
-    Result result;
-    std::vector<double> ref_copy = theta_ref;
-
-    // 初始猜测：平移上一次最优序列 -> 转为增量 d
-    std::vector<double> u_init(N_, 0.0);
-    for (int i = 0; i < N_ - 1; ++i) u_init[i] = prev_u_seq_[i + 1];
-    if (!prev_u_seq_.empty()) u_init[N_ - 1] = prev_u_seq_.back();
-
-    std::vector<double> d(N_, 0.0);
-    d[0] = std::clamp(u_init[0] - prev_torque_, -rate_step_, rate_step_);
-    for (int k = 1; k < N_; ++k) {
-        d[k] = std::clamp(u_init[k] - u_init[k - 1], -rate_step_, rate_step_);
-    }
-
-    ceres::Problem problem;
-    MPCCostFunctor* cost_functor = new MPCCostFunctor(this, theta, omega, ref_copy);
-    // 残差 = 位置(N) + 力矩(N) + 角速度(N) + 力矩变化(N-1)
-    int num_residuals = 4 * N_ - 1;
-    // 自动求导：动力学模板化，Ceres 用 Jet 链式法则计算雅可比（替代数值微分）
-    auto* cost_function = new ceres::DynamicAutoDiffCostFunction<MPCCostFunctor>(
-        cost_functor, ceres::TAKE_OWNERSHIP);
-    cost_function->SetNumResiduals(num_residuals);
-    cost_function->AddParameterBlock(N_);
-    problem.AddResidualBlock(cost_function, nullptr, d.data());
-
-    // 参数硬边界：所有增量 d[k] 均受最大力矩变化率限制
+MPCController::Result MPCController::step(
+    const Estimate& state, const std::vector<double>& reference) {
+    const auto started = std::chrono::steady_clock::now();
+    for (double value : state.motion)
+        if (!std::isfinite(value)) throw std::invalid_argument("双惯量初始状态必须有限");
+    if (!std::isfinite(state.disturbance) || !std::isfinite(state.chassis_acceleration))
+        throw std::invalid_argument("双惯量扰动与底盘角加速度必须有限");
+    if (reference.size() != static_cast<std::size_t>(N_)) throw std::invalid_argument("头部参考长度与预测窗口不符");
+    for (double value : reference) if (!std::isfinite(value)) throw std::invalid_argument("头部参考必须有限");
+    std::vector<double> increments(N_);
+    double previous = previous_torque_;
     for (int k = 0; k < N_; ++k) {
-        problem.SetParameterLowerBound(d.data(), k, -rate_step_);
-        problem.SetParameterUpperBound(d.data(), k,  rate_step_);
+        const double target = previous_sequence_[std::min(k+1, N_-1)];
+        increments[k] = std::clamp(target-previous, -rate_step_, rate_step_);
+        previous = std::clamp(previous+increments[k], -max_torque_, max_torque_);
     }
-
+    ceres::Problem problem;
+    auto* cost = new ceres::DynamicAutoDiffCostFunction<MPCCostFunctor, 16>(new MPCCostFunctor(this, state, reference));
+    cost->AddParameterBlock(N_); cost->SetNumResiduals(6*N_);
+    problem.AddResidualBlock(cost, nullptr, increments.data());
+    for (int k = 0; k < N_; ++k) {
+        problem.SetParameterLowerBound(increments.data(), k, -rate_step_);
+        problem.SetParameterUpperBound(increments.data(), k, rate_step_);
+    }
     ceres::Solver::Options options;
-    options.max_num_iterations = max_iter_;
-    options.function_tolerance = 1e-8;
-    options.parameter_tolerance = 1e-8;
-    options.minimizer_progress_to_stdout = false;
-    options.num_threads = 1;
+    options.max_num_iterations = max_iter_; options.num_threads = 1;
+    // 为观测更新、结果预测与通信提交保留控制周期余量。
+    options.max_solver_time_in_seconds = dt_*.4;
     options.linear_solver_type = ceres::DENSE_QR;
+    options.function_tolerance = 1e-6; options.gradient_tolerance = 1e-8;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
-
-    // 由最终 d 重建力矩序列
-    std::vector<double> u(N_);
-    u[0] = std::clamp(prev_torque_ + d[0], -max_torque_, max_torque_);
-    for (int k = 1; k < N_; ++k) {
-        u[k] = std::clamp(u[k - 1] + d[k], -max_torque_, max_torque_);
+    if (!summary.IsSolutionUsable()) throw std::runtime_error("双惯量 MPC 求解失败: "+summary.BriefReport());
+    previous = previous_torque_;
+    for (int k = 0; k < N_; ++k) {
+        previous = std::clamp(previous+increments[k], -max_torque_, max_torque_);
+        previous_sequence_[k] = previous;
     }
-
-    if (!summary.IsSolutionUsable()) {
-        // 求解失败：退化为 0 力矩，输出当前状态
-        prev_u_seq_.assign(N_, 0.0);
-        prev_torque_ = 0.0;
-        result.torque = 0.0;
-        result.theta = theta;
-        result.omega = omega;
-        return result;
-    }
-
-    prev_u_seq_ = u;
-    prev_torque_ = u[0];
-
-    // 缓存本次参考序列与完整预测位置序列（供上层查询）
-    last_ref_ = ref_copy;
-    last_pred_.clear();
-    {
-        std::vector<double> theta_pred, omega_pred;
-        predictTrajectory(theta, omega, u, theta_pred, omega_pred);   // double 实例化
-        // predictTrajectory 输出 N 个预测点（不含当前），与 last_ref_ 一一对应
-        last_pred_ = theta_pred;
-    }
-
-    // 第一步预测状态（应用 u[0] 一个控制周期）
-    double th = theta, om = omega;
-    for (int step = 0; step < steps_per_control_; ++step) {
-        auto p = dynamicsStep(th, om, u[0], dt_sim_);
-        th = p.first;
-        om = p.second;
-    }
-    result.torque = u[0];
-    result.theta = th;
-    result.omega = om;
+    const double previous_latency = decision_latency_;
+    // 决策形成后才能发送，将计算耗时计入输入延迟。
+    decision_latency_ = seconds(std::chrono::steady_clock::now(), started)+.0002;
+    const auto predicted = predict(state, previous_sequence_);
+    decision_latency_ = .8*previous_latency+.2*seconds(std::chrono::steady_clock::now(), started);
+    Result result;
+    result.torque = previous_sequence_.front(); result.next = predicted.front();
+    for (const auto& x : predicted) { result.head_prediction.push_back(x[2]); result.motor_prediction.push_back(x[0]); }
     return result;
 }
 

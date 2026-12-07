@@ -1,144 +1,162 @@
 #ifndef TCS_MPC_CONTROLLER_H
 #define TCS_MPC_CONTROLLER_H
 
-#include <vector>
-#include <utility>
-#include <cmath>
+#include "tcs/communication/FusionFilter.h"
+#include <Eigen/Core>
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <deque>
+#include <vector>
 
 namespace tcs {
 
 // ============================================================================
-// MPCController — 偏航轴 MPC 求解器（Ceres）
+// MPCController — 双惯量状态估计与带输入延迟的 MPC
 //
-// 模型: J * dω/dt = τ - τ_c * sign(ω) - b * ω + τ_d
-//   （sign 用 tanh 软符号近似，与 param_ident 一致）
-//
-// 限制:
-//   - 最大力矩   max_torque      (N·m)，参数硬边界
-//   - 最大力矩变化率 max_torque_rate (N·m/s)，通过增量重参数化硬约束
-//
-// 参考轨迹: theta_ref 为未来 N 个控制周期（长度 N）的多圈连续参考角度，
-//   ref[i] 对应预测 theta_pred[i+1]；位置误差直接相减（不归一化到 (-π, π]），
-//   保留圈数语义——目标与当前状态差多少圈就跟踪多少圈。
-//
-// 目标函数: 位置跟踪误差用平滑绝对值 sqrt(err² + a)（a = smooth_eps，很小的正数，
-//   默认 1e-6；|err| ≫ √a 时 ≈ |err|，err = 0 附近连续可导），
-//   控制量（R）、力矩变化率（Rd）与角速度惩罚采用平方形式。
-//
-// 求导方式: 动力学/代价函数均模板化（T = double 或 ceres::Jet），
-//   由 Ceres DynamicAutoDiffCostFunction 自动求导（链式法则），
-//   替代原先的有限差分数值微分。
+// 观测：MCU 编码器提供电机角度/速度；联合姿态与 gyro 提供头部角度/速度。
+// 估计：四维机械状态、头部航向偏差、gyro 偏置和附加扰动力矩；按各自接收时间
+//       更新观测，保留短时观测窗口处理 MCU 与 IMU 的异步到达。
+// 预测：依据成功提交的历史力矩处理输入延迟，RK4 子步满足摩擦与弹性模态尺度。
+// 求解：跟踪头部位置和速度，同时惩罚力矩、力矩变化、传动扭转与相对速度。
+// 输出：电机侧位置/速度用于发送，头部侧位置序列用于跟踪诊断。
 // ============================================================================
 class MPCController {
 public:
+    // 车辆参数输入；角度折算到编码器输出轴，力矩采用实测辨识时的指令单位。
+    // 调用方可以从配置构造完整参数，或通过 defaultParameters() 取得默认参数后修改。
+    struct Parameters {
+        double motor_inertia;        // 电机侧等效转动惯量
+        double head_inertia;         // 头部侧转动惯量
+        double stiffness;            // 传动扭转刚度
+        double damping;              // 传动相对速度阻尼
+        double motor_viscous;        // 电机侧粘滞摩擦
+        double head_viscous;         // 头部侧粘滞摩擦
+        double motor_coulomb;        // 电机侧库仑摩擦
+        double head_coulomb;         // 头部侧库仑摩擦
+        double constant_torque;      // 辨识常数力矩
+        double input_delay;          // 指令输入延迟，秒
+        double initial_gyro_bias;    // gyro 角速度偏置初值，rad/s
+        double velocity_weight;      // 头部速度跟踪代价
+        double relative_velocity_weight; // 传动相对速度代价
+        double twist_weight;         // 传动扭转角代价
+        double observation_timeout;  // MCU/IMU 观测超时，秒
+    };
+    static Parameters defaultParameters();
+
+    using Time = std::chrono::steady_clock::time_point;
+    struct Estimate {
+        std::array<double, 4> motion{};
+        double heading_bias = 0;
+        double gyro_bias = 0;
+        double disturbance = 0;
+        double chassis_acceleration = 0;
+        Time time{};
+    };
     struct Result {
-        double torque = 0.0;  // 第一步控制力矩
-        double theta  = 0.0;  // 第一步预测位置 (rad)
-        double omega  = 0.0;  // 第一步预测速度 (rad/s)
+        double torque = 0;
+        std::array<double, 4> next{};
+        std::vector<double> head_prediction;
+        std::vector<double> motor_prediction;
     };
 
-    MPCController(double dt_control, double dt_sim,
-                  double J, double tau_c, double b, double tau_d,
-                  double max_torque, double max_torque_rate,
-                  int N, double Q, double R, double Rd, int max_iter,
-                  double smooth_eps = 1e-6,
-                  double velocity_residual_scale = 0.0);
+    MPCController(double dt, int horizon, double max_torque, double max_torque_rate,
+        double Q, double R, double Rd, int max_iter, double smooth_eps, double integral_gain,
+        const Parameters& parameters);
 
-    Result step(double theta, double omega, const std::vector<double>& theta_ref);
-
-    // ── 供 CostFunctor 调用（模板：double 运行时 / ceres::Jet 自动求导）──
-    // 输出 N 个预测点：theta_pred[k] / omega_pred[k] 为施加 u[0..k] 后
-    // （k+1 个控制周期后）的状态，不含初始状态 theta0
-    template <typename T>
-    void predictTrajectory(const T& theta0, const T& omega0,
-                           const std::vector<T>& u_seq,
-                           std::vector<T>& theta_pred,
-                           std::vector<T>& omega_pred) const {
-        theta_pred.clear();
-        omega_pred.clear();
-        theta_pred.reserve(N_);
-        omega_pred.reserve(N_);
-
-        T theta = theta0, omega = omega0;
-        for (int k = 0; k < N_; ++k) {
-            T tau = u_seq[k];
-            for (int step = 0; step < steps_per_control_; ++step) {
-                auto p = dynamicsStep(theta, omega, tau, dt_sim_);
-                theta = p.first;
-                omega = p.second;
-            }
-            theta_pred.push_back(theta);
-            omega_pred.push_back(omega);
-        }
-    }
-
-    // 供 CostFunctor 读取
-    int    N()          const { return N_; }
-    double Q()          const { return Q_; }
-    double R()          const { return R_; }
-    double Rd()         const { return Rd_; }
-    double maxTorque()  const { return max_torque_; }
-    double rateStep()   const { return rate_step_; }
-    double prevTorque() const { return prev_torque_; }
-    // 位置跟踪误差平滑绝对值常数 a：代价 = Q * sqrt(err² + a)
-    double smoothEps()  const { return smooth_eps_; }
-
-    // 最新一次 step 的参考（目标）序列（N 个）与预测位置序列（N 个，不含当前状态）
-    const std::vector<double>& lastRef()  const { return last_ref_; }
-    const std::vector<double>& lastPred() const { return last_pred_; }
-
-    // 重置求解器内部状态（热启动序列、上次力矩、参考/预测缓存），供仿真重启等场景使用
-    void reset() {
-        prev_u_seq_.assign(N_, 0.0);
-        prev_torque_ = 0.0;
-        last_ref_.clear();
-        last_pred_.clear();
-    }
+    Estimate observe(const YawChassisFusion::McuPrimaryOutput& motor,
+        const YawChassisFusion::StrictPose& imu, Time time, bool integral_enable);
+    Result step(const Estimate& state, const std::vector<double>& head_reference);
+    Result zeroCommand(const Estimate& state);
+    void commandSent(double torque, Time submitted_at);
+    std::vector<std::array<double, 4>> predict(const Estimate& state, const std::vector<double>& torque) const;
 
 private:
     friend class MPCCostFunctor;
-    double dt_control_, dt_sim_;
-    int    steps_per_control_;
-    double J_, tau_c_, b_, tau_d_;
-    double max_torque_, max_torque_rate_;
-    double rate_step_;   // 每个控制步允许的最大力矩增量 = max_torque_rate * dt_control
-    int    N_;
-    double Q_, R_, Rd_;
-    int    max_iter_;
-    double smooth_eps_;   // 位置误差平滑绝对值常数 a（sqrt(err² + a)），很小的正数
-    double velocity_residual_scale_; // 角速度残差系数，实际代价权重为系数平方
 
-    // 上一次最优控制序列（用于热启动）
-    std::vector<double> prev_u_seq_;
-    // 上一次实际施加的力矩（用于第一步力矩变化率硬约束）
-    double prev_torque_ = 0.0;
+    // 模型存储与动力学运算仅供控制器内部使用，构造时复制调用方传入的车辆参数。
+    struct TwoInertiaParams : Parameters {
+        TwoInertiaParams();
+        explicit TwoInertiaParams(const Parameters& parameters) : Parameters(parameters) {}
+        void validate() const;
+        double integrationStep() const;
 
-    // 最新一次 step 的参考序列与预测位置序列（供上层查询）
-    std::vector<double> last_ref_;
-    std::vector<double> last_pred_;
+        // 状态顺序：电机角度、角速度，头部角度、角速度；均相对底盘。
+        // 传动力矩由两侧角度差和角速度差产生，底盘角加速度作用于两侧。
+        template<class T>
+        std::array<T, 4> derivative(const std::array<T, 4>& x, const T& u, double disturbance,
+                                    double chassis_acceleration = 0) const {
+            const T belt = stiffness * (x[0] - x[2]) + damping * (x[1] - x[3]);
+            return {x[1], (u + constant_torque + disturbance - motor_viscous * x[1] -
+                motor_coulomb * tanh(100.0 * x[1]) - belt) / motor_inertia - chassis_acceleration,
+                x[3], (belt - head_viscous * x[3] - head_coulomb * tanh(100.0 * x[3])) /
+                head_inertia - chassis_acceleration};
+        }
 
-    // 摩擦力矩（软符号 tanh；tanh 依赖 ADL：double → ::tanh，Jet → ceres::tanh）
-    template <typename T>
-    T frictionTorque(const T& omega) const {
-        const double lambda_omega = 100.0;
-        T soft_sign = tanh(lambda_omega * omega);
-        return -soft_sign * tau_c_ - b_ * omega;
+        // RK4 单个积分子步；调用方按 integrationStep() 限制子步长度。
+        template<class T>
+        std::array<T, 4> integrate(const std::array<T, 4>& x, const T& u, double disturbance,
+                                   double dt, double chassis_acceleration = 0) const {
+            const auto shifted = [&](const std::array<T, 4>& slope, double scale) {
+                std::array<T, 4> value;
+                for (int i = 0; i < 4; ++i) value[i] = x[i] + scale * slope[i];
+                return value;
+            };
+            const auto a = derivative(x, u, disturbance, chassis_acceleration);
+            const auto b = derivative(shifted(a, dt / 2), u, disturbance, chassis_acceleration);
+            const auto c = derivative(shifted(b, dt / 2), u, disturbance, chassis_acceleration);
+            const auto d = derivative(shifted(c, dt), u, disturbance, chassis_acceleration);
+            std::array<T, 4> value;
+            for (int i = 0; i < 4; ++i) value[i] = x[i] + dt / 6 * (a[i] + 2.0*b[i] + 2.0*c[i] + d[i]);
+            return value;
+        }
+    };
+    // 电机角度/速度、头部角度/速度、航向偏差、gyro 偏置、附加扰动力矩。
+    using Vector = Eigen::Matrix<double, 7, 1>;
+    using Matrix = Eigen::Matrix<double, 7, 7>;
+    struct Filter {
+        Time time{};
+        Vector x = Vector::Zero();
+        Matrix covariance = Matrix::Zero();
+        Time chassis_time{};
+        double chassis_rate = 0, chassis_acceleration = 0;
+    };
+    struct Measurement { Time time; bool motor; double angle; double rate; double chassis_rate; };
+    struct Command { Time time; double torque; };
+    struct Segment { double dt; int index; double torque; bool endpoint; };
+
+    double commandAt(Time time) const;
+    Time nextCommandEffect(Time time, Time end) const;
+    void propagate(Filter& filter, Time end, bool integral_enable) const;
+    void correct(Filter& filter, const Measurement& measurement) const;
+    std::vector<Segment> integrationPlan(Time start) const;
+
+    template<class T>
+    void rollout(const Estimate& initial, const std::vector<T>& torque, const std::vector<Segment>& plan,
+                 std::vector<std::array<T, 4>>& output) const {
+        std::array<T, 4> x;
+        for (int i = 0; i < 4; ++i) x[i] = T(initial.motion[i]);
+        output.clear();
+        output.reserve(N_);
+        for (const auto& segment : plan) {
+            const T u = segment.index < 0 ? T(segment.torque) : torque[segment.index];
+            x = p_.integrate(x, u, initial.disturbance, segment.dt, initial.chassis_acceleration);
+            if (segment.endpoint) output.push_back(x);
+        }
     }
 
-    // 单步显式欧拉动力学（不对速度做任何截断/限制）
-    template <typename T>
-    std::pair<T, T> dynamicsStep(const T& theta, const T& omega,
-                                 const T& tau, double dt) const {
-        T tau_f = frictionTorque(omega);
-        T tau_net = tau + tau_f + tau_d_;
-        T alpha = tau_net / J_;
-        T omega_new = omega + alpha * dt;
-        T theta_new = theta + omega_new * dt;
-        return {theta_new, omega_new};
-    }
+    TwoInertiaParams p_;
+    double dt_, max_torque_, rate_step_, Q_, R_, Rd_, smooth_eps_, integral_gain_;
+    int N_, max_iter_;
+    double max_step_, previous_torque_ = 0, decision_latency_ = 0;
+    bool initialized_ = false;
+    Filter anchor_;
+    Time last_motor_{}, last_imu_{};
+    std::deque<Command> commands_;
+    std::deque<Measurement> measurements_;
+    std::vector<double> previous_sequence_;
 };
-
 
 } // namespace tcs
 #endif // TCS_MPC_CONTROLLER_H
