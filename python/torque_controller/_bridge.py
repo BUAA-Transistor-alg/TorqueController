@@ -14,6 +14,7 @@
 
 import ctypes
 import os
+import json
 from ctypes import Structure, c_uint8, c_float, c_double, c_uint32, c_bool, c_int, c_int64
 
 _LIB_ENVS = ("TCS_LIB", "TORQUE_CONTROLLER_LIB")
@@ -217,6 +218,12 @@ _lib.tcs_robot_comm_send_to_mcu.restype        = c_bool
 _lib.tcs_robot_comm_send_to_imu.argtypes       = [ctypes.c_void_p, ctypes.POINTER(TcsImuSendPacket)]
 _lib.tcs_robot_comm_send_to_imu.restype        = c_bool
 _lib.tcs_robot_comm_stop.argtypes              = [ctypes.c_void_p]
+_lib.tcs_robot_comm_recording.argtypes = [ctypes.c_void_p, c_bool]
+_lib.tcs_robot_comm_recording.restype = None
+_lib.tcs_robot_comm_take_records.argtypes = [ctypes.c_void_p]
+_lib.tcs_robot_comm_take_records.restype = ctypes.c_void_p
+_lib.tcs_robot_comm_free_records.argtypes = [ctypes.c_void_p]
+_lib.tcs_robot_comm_free_records.restype = None
 
 _lib.tcs_yaw_mpc_create.argtypes = [
     ctypes.c_void_p,                       # TcsRobotCommHandle*
@@ -396,6 +403,16 @@ class TcsRobotCommunication:
 
     def get_latest_data(self) -> TcsRobotLatestData:
         return _lib.tcs_robot_comm_get_latest_data(self._handle)
+
+    def recording(self, enabled=True):
+        _lib.tcs_robot_comm_recording(self._handle, enabled)
+
+    def take_records(self):
+        pointer = _lib.tcs_robot_comm_take_records(self._handle)
+        try:
+            return json.loads(ctypes.string_at(pointer))
+        finally:
+            _lib.tcs_robot_comm_free_records(pointer)
 
     def get_fused_data(self) -> TcsRobotFusedData:
         return _lib.tcs_robot_comm_get_fused_data(self._handle)

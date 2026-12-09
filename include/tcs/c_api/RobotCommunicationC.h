@@ -154,6 +154,11 @@ bool tcs_robot_comm_send_to_imu(TcsRobotCommHandle* handle, const TcsImuSendPack
 // 停止通信
 void tcs_robot_comm_stop(TcsRobotCommHandle* handle);
 
+// 开启逐包接收记录；JSON 批次由调用方取出，并通过配套接口释放。
+void tcs_robot_comm_recording(TcsRobotCommHandle* handle, bool enabled);
+char* tcs_robot_comm_take_records(TcsRobotCommHandle* handle);
+void tcs_robot_comm_free_records(char* records);
+
 // ── yaw MPC 求解（参考序列 + 求解，不发送；返回将要发送的值）──
 
 // 双惯量辨识参数与附加跟踪代价；字段顺序与 tcs::MPCController::Parameters 一致。

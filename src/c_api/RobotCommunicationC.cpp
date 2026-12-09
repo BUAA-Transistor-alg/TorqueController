@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <nlohmann/json.hpp>
 
 // ============================================================================
 // 编译期验证：C 结构体与 C++ 结构体逐字段偏移一致
@@ -198,6 +199,47 @@ void tcs_robot_comm_stop(TcsRobotCommHandle* handle) {
     if (handle)
         handle->impl.stop();
 }
+
+void tcs_robot_comm_recording(TcsRobotCommHandle* handle, bool enabled) {
+    if (!handle) throw std::invalid_argument("通信句柄不能为空");
+    handle->impl.setMcuRecordingEnabled(enabled);
+    handle->impl.setImuRecordingEnabled(enabled);
+}
+
+char* tcs_robot_comm_take_records(TcsRobotCommHandle* handle) {
+    if (!handle) throw std::invalid_argument("通信句柄不能为空");
+    const auto mcu = handle->impl.takeMcuRecords();
+    const auto imu = handle->impl.takeImuRecords();
+    if (mcu.dropped_samples || imu.dropped_samples) throw std::runtime_error("采集接收队列发生丢包");
+    using Json = nlohmann::json;
+    Json records = Json::array();
+    const auto stamp = [](auto time) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+    };
+    const auto imu_packet = [](const auto& p) {
+        return Json{{"gx", p.gx}, {"gy", p.gy}, {"gz", p.gz},
+            {"ax", p.ax}, {"ay", p.ay}, {"az", p.az}, {"euler_yaw", p.euler_yaw},
+            {"euler_pitch", p.euler_pitch}, {"euler_roll", p.euler_roll},
+            {"dt_one_tenth_ms", p.dt_one_tenth_ms}, {"crc32", p.crc32}};
+    };
+    for (const auto& s : mcu.samples) {
+        const auto& p = s.packet;
+        records.push_back({{"kind", "mcu"}, {"sample_id", s.sample_id}, {"received_at_ns", stamp(s.received_at)},
+            {"packet", {{"yaw_angle", p.yaw_angle}, {"yaw_omega", p.yaw_omega}, {"pitch_angle", p.pitch_angle},
+                {"chassis_imu_yaw", p.chassis_imu_yaw}, {"chassis_imu_omega", p.chassis_imu_omega},
+                {"yaw_temperature", p.yaw_temperature}, {"auto_aim_switch", p.auto_aim_switch},
+                {"fold", p.fold}, {"crc8", p.crc8}}}});
+    }
+    for (const auto& s : imu.samples)
+        records.push_back({{"kind", "imu"}, {"sample_id", s.sample_id}, {"received_at_ns", stamp(s.received_at)},
+            {"packet", imu_packet(s.packet)}, {"mount_compensated", imu_packet(s.compensated_packet)}});
+    const auto serialized = records.dump();
+    auto* result = new char[serialized.size()+1];
+    std::memcpy(result, serialized.c_str(), serialized.size()+1);
+    return result;
+}
+
+void tcs_robot_comm_free_records(char* records) { delete[] records; }
 
 // ============================================================================
 // 实车 MPC 控制器 C API（替代旧 mpc_c_api）
