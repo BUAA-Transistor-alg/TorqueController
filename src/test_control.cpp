@@ -62,7 +62,7 @@ class Receiver {
     ImuCommunication imu_;
 
 public:
-    Receiver()
+    explicit Receiver(bool imu_mount_flip)
         : mcu_([this](const mcu::ReceivePacket& packet) {
               std::lock_guard<std::mutex> lock(mutex_);
               state_.raw_mcu = packet;
@@ -80,7 +80,7 @@ public:
                             packet.gx, packet.gy, packet.gz);
               state_.imu_time = Clock::now();
               ++state_.imu_count;
-          }, false) {
+          }, false, imu_mount_flip) {
         mcu_.startWorker();
         imu_.startWorker();
     }
@@ -104,8 +104,11 @@ class DemoReceiver {
     Snapshot state_;
     McuDataPreprocessor preprocessor_;
     YawChassisFusion fusion_;
+    bool imu_mount_flip_ = false;
 
 public:
+    explicit DemoReceiver(bool imu_mount_flip) : imu_mount_flip_(imu_mount_flip) {}
+
     Snapshot snapshot() {
         const auto now = Clock::now();
         const double t = std::chrono::duration<double>(now - start_).count();
@@ -123,14 +126,14 @@ public:
         imu.gy = static_cast<float>((chassis_rate + yaw_rate) * std::sin(pitch));
         imu.gz = static_cast<float>((chassis_rate + yaw_rate) * std::cos(pitch));
         imu.dt_one_tenth_ms = 160;
-        // 根据编译配置生成传感器坐标系数据，再通过实际安装补偿路径。
+        // 按运行时开关生成传感器坐标系数据，再走实际安装补偿路径。
         auto sensor = imu;
-#if IS_INFANTRY_2
-        sensor.gx = -sensor.gx;
-        sensor.gz = -sensor.gz;
-        sensor.euler_roll -= pi;
-#endif
-        imu = tcs::compensateImuMount(sensor);
+        if (imu_mount_flip_) {
+            sensor.gx = -sensor.gx;
+            sensor.gz = -sensor.gz;
+            sensor.euler_roll -= pi;
+        }
+        imu = tcs::compensateImuMount(sensor, imu_mount_flip_);
         auto& raw = state_.raw_mcu;
         const auto params = McuDataPreprocessor::defaultParams();
         raw.yaw_angle = yaw;
@@ -299,7 +302,8 @@ std::string pair(const std::string& label, double a, double b, int precision = 2
 }
 
 void draw(const Snapshot& s, const Font& font, int width, int height,
-          double azimuth, double elevation, double distance, bool strict, bool demo) {
+          double azimuth, double elevation, double distance, bool strict, bool demo,
+          bool imu_mount_flip) {
     const double imu_age = age(s.imu_time, s.imu_count), mcu_age = age(s.mcu_time, s.mcu_count);
     const bool ready = s.imu_count && s.mcu_count && s.fused.valid;
     const bool fresh = ready && imu_age < 0.5 && mcu_age < 0.5;
@@ -409,11 +413,8 @@ void draw(const Snapshot& s, const Font& font, int width, int height,
     line("Drag: orbit | Wheel: zoom | R: reset view");
     line("F: fused | S: strict | Esc: exit");
     line("Schematic dimensions; world position fixed");
-#if IS_INFANTRY_2
-    line("IMU mount: Y 180 deg compensation ON");
-#else
-    line("IMU mount: standard installation");
-#endif
+    line(imu_mount_flip ? "IMU mount: Y 180 deg compensation ON"
+                        : "IMU mount: standard installation");
     glDisable(GL_BLEND);
 }
 
@@ -436,18 +437,22 @@ void screenshot(const char* path, int width, int height) {
 int main(int argc, char** argv) {
     int frame_limit = 0;
     bool demo = false;
+    bool imu_mount_flip = false;
     const char* capture = nullptr;
     const char* font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
-            std::cout << "Usage: test_control [--demo] [--font PATH] [--frames N] [--screenshot PATH.bmp]\n"
+            std::cout << "Usage: test_control [--demo] [--imu-flip] [--font PATH] [--frames N] [--screenshot PATH.bmp]\n"
                          "Receive-only IMU/MCU fusion viewer. Drag: orbit; wheel: zoom;\n"
                          "F: fused; S: strict; R: reset camera; Esc: exit.\n"
+                         "Default IMU mount: standard installation; --imu-flip applies\n"
+                         "the Y 180 deg reversed-mount compensation at runtime.\n"
                          "Geometry uses schematic metres; translation stays at the origin.\n";
             return 0;
         }
         if (arg == "--demo") { demo = true; continue; }
+        if (arg == "--imu-flip") { imu_mount_flip = true; continue; }
         require(i + 1 < argc, "Missing argument value: " + arg);
         if (arg == "--frames") {
             std::size_t consumed = 0;
@@ -477,8 +482,8 @@ int main(int argc, char** argv) {
     {
         Font font(font_path);
         std::unique_ptr<Receiver> receiver;
-        if (!demo) receiver = std::make_unique<Receiver>();
-        DemoReceiver demo_receiver;
+        if (!demo) receiver = std::make_unique<Receiver>(imu_mount_flip);
+        DemoReceiver demo_receiver(imu_mount_flip);
         double azimuth = -30, elevation = -65, distance = 2.5;
         bool strict = false;
         int frame = 0;
@@ -507,7 +512,8 @@ int main(int argc, char** argv) {
             SDL_GL_GetDrawableSize(window, &width, &height);
             if (!width || !height) { SDL_Delay(16); continue; }
             const auto state = demo ? demo_receiver.snapshot() : receiver->snapshot();
-            draw(state, font, width, height, azimuth, elevation, distance, strict, demo);
+            draw(state, font, width, height, azimuth, elevation, distance, strict, demo,
+                 imu_mount_flip);
             require(glGetError() == GL_NO_ERROR, "OpenGL rendering failed");
             ++frame;
             if (capture && frame == frame_limit) screenshot(capture, width, height);

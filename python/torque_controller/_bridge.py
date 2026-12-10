@@ -186,6 +186,8 @@ class TcsMpcStepResult(Structure):
 
 # ── 函数签名 ──
 _lib.tcs_robot_comm_create.restype             = ctypes.c_void_p
+_lib.tcs_robot_comm_create_ex.argtypes         = [ctypes.c_int]
+_lib.tcs_robot_comm_create_ex.restype          = ctypes.c_void_p
 _lib.tcs_robot_comm_destroy.argtypes           = [ctypes.c_void_p]
 _lib.tcs_robot_comm_get_latest_data.argtypes   = [ctypes.c_void_p]
 _lib.tcs_robot_comm_get_latest_data.restype    = TcsRobotLatestData
@@ -378,10 +380,11 @@ class TcsMPCController:
 class TcsRobotCommunication:
     """RobotCommunication（C++ 侧 tcs::RobotCommunication）的 Python 接口"""
 
-    def __init__(self):
-        self._handle = _lib.tcs_robot_comm_create()
+    def __init__(self, imu_mount_flip: bool = False):
+        """imu_mount_flip=True：IMU 绕 Y 轴旋转 180° 反装，启用运行时安装补偿"""
+        self._handle = _lib.tcs_robot_comm_create_ex(1 if imu_mount_flip else 0)
         if not self._handle:
-            raise RuntimeError("tcs_robot_comm_create() returned NULL")
+            raise RuntimeError("tcs_robot_comm_create_ex() returned NULL")
 
     def get_latest_data(self) -> TcsRobotLatestData:
         return _lib.tcs_robot_comm_get_latest_data(self._handle)

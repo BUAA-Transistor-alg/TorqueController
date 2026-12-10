@@ -50,8 +50,6 @@ find_package(Ceres REQUIRED)
 # 本仓库对外暴露的唯一 include 根目录（第二级目录名不再出现在搜索路径里）
 set(TCS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-option(IS_INFANTRY_2 "启用 Infantry2 的 IMU 绕 Y 轴旋转 180 度安装补偿" OFF)
-
 # ============================================================================
 # 通信库（串口协议 + CRC + MCU 数据预处理 + yaw/底盘融合滤波器）
 # ============================================================================
@@ -98,11 +96,6 @@ target_include_directories(tcs_robot_comm_c PUBLIC
 )
 target_compile_features(tcs_robot_comm_c PUBLIC cxx_std_17)
 target_link_libraries(tcs_robot_comm_c PUBLIC ${TCS_UDEV_LIBRARY} ${CERES_LIBRARIES})
-
-foreach(tcs_target tcs_communication tcs_robot_comm_c)
-    target_compile_definitions(${tcs_target} PUBLIC
-        IS_INFANTRY_2=$<BOOL:${IS_INFANTRY_2}>)
-endforeach()
 
 # ============================================================================
 # 示例 / 工具

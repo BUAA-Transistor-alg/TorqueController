@@ -24,6 +24,10 @@ SAMPLE_LEN     = 300
 SEED = 42
 np.random.seed(SEED)
 
+# IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 True（运行时补偿；影响 gz 符号，
+# 采集辨识数据前必须与实车一致）
+IMU_MOUNT_FLIP = False
+
 # 轨迹规划器参数 (与 trajectory_viz 一致)
 MAX_VEL   = 30.0       # rad/s
 MAX_ACCEL = 50.0       # rad/s²
@@ -151,7 +155,7 @@ def main():
     all_targets = load_all_targets()
 
     print("Connecting to robot...")
-    robot = TcsRobotCommunication()
+    robot = TcsRobotCommunication(imu_mount_flip=IMU_MOUNT_FLIP)
     print("Waiting for data...")
     while True:
         data = robot.get_latest_data()

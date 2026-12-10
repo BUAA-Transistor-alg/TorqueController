@@ -111,6 +111,9 @@ public:
     // smooth_eps：位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)，默认 1e-6）
     // feedback_delay_s：融合反馈整体滞后的估计秒数，默认 0 关闭恒速外推
     // velocity_residual_scale：角速度残差系数，默认 0 关闭，代价权重为该系数的平方
+    // imu_mount_flip：IMU 是否绕 Y 轴旋转 180° 反装，默认 false = 标准安装；
+    //   true 时对 IMU 数据做安装补偿（gx/gz、ax/az 取反，euler_roll 加 π），
+    //   融合/IMU/诊断数据均为补偿后的坐标系。该开关为运行时参数，无需重新编译。
     RobotController(double dt_control, int N,
                     double J, double tau_c, double b, double tau_d,
                     double max_torque, double max_torque_rate,
@@ -121,7 +124,8 @@ public:
                     bool sequence_mode = false,
                     double smooth_eps = 1e-6,
                     double feedback_delay_s = 0.0,
-                    double velocity_residual_scale = 0.0);
+                    double velocity_residual_scale = 0.0,
+                    bool imu_mount_flip = false);
     ~RobotController();
 
     // 统一获取：mcu/imu 原始 + 融合输出 + mpc 状态（含参考/预测序列与积分值）

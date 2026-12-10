@@ -42,6 +42,9 @@ PITCH_MAX_DEG =  20.0   # pitch 上限 (度)
 YAW_SENS   =  0.003     # 鼠标水平每像素 → yaw rad
 PITCH_SENS =  0.003     # 鼠标竖向每像素 → pitch rad
 
+# IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 True（运行时补偿，无需重新编译）
+IMU_MOUNT_FLIP = False
+
 # 轨迹规划器参数 (与 trajectory_viz 一致)
 MAX_VEL   = 30.0       # rad/s
 MAX_ACCEL = 50.0       # rad/s²
@@ -242,7 +245,7 @@ def main():
     clock = pygame.time.Clock()
 
     # 通信
-    robot = TcsRobotCommunication()
+    robot = TcsRobotCommunication(imu_mount_flip=IMU_MOUNT_FLIP)
     print("Waiting for IMU & MCU data...")
     while True:
         data = robot.get_latest_data()

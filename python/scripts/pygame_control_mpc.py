@@ -56,6 +56,10 @@ TAU_C   = 0.122514
 B_FRIC  = 0.025648
 TAU_D   = 0.0            # tau_d 设为 0
 
+# ================== IMU 安装方式 ==================
+# IMU 绕 Y 轴旋转 180° 反装时设为 True（运行时补偿，无需重新编译）
+IMU_MOUNT_FLIP = False
+
 # ================== 约束 ==================
 MAX_TORQUE      = 1.0    # 最大力矩 (N·m)
 MAX_TORQUE_RATE = 40.0   # 最大力矩变化率 (N·m/s)
@@ -252,7 +256,7 @@ def main():
     font = pygame.font.Font(None, 26)
 
     # 通信 + 融合滤波器
-    robot = TcsRobotCommunication()
+    robot = TcsRobotCommunication(imu_mount_flip=IMU_MOUNT_FLIP)
     print("Waiting for fused data (IMU + MCU yaw)...")
     while True:
         fused = robot.get_fused_data()

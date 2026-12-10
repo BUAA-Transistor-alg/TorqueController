@@ -135,6 +135,11 @@ int main() {
         TcsRobotCommHandle* comm = tcs_robot_comm_create();
         check(comm != nullptr, "tcs_robot_comm_create() 返回非 NULL（无硬件亦可）");
 
+        TcsRobotCommHandle* flip_comm = tcs_robot_comm_create_ex(1);
+        check(flip_comm != nullptr, "tcs_robot_comm_create_ex(1) 返回非 NULL");
+        tcs_robot_comm_stop(flip_comm);
+        tcs_robot_comm_destroy(flip_comm);
+
         TcsRobotLatestData_C latest = tcs_robot_comm_get_latest_data(comm);
         TcsRobotFusedData_C fused = tcs_robot_comm_get_fused_data(comm);
         TcsRobotStrictPose_C strict = tcs_robot_comm_get_strict_pose(comm);

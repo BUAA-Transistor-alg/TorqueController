@@ -50,20 +50,20 @@ target_link_libraries(your_target PRIVATE tcs::robot_comm_c)
 bash ./build.sh            # 等价于 cmake + make -j$(nproc)
 ```
 
-IMU 绕 Y 轴旋转 180° 安装时，启用安装补偿后构建（在子模组目录执行）：
+IMU 绕 Y 轴旋转 180° 安装时，安装补偿现在是**运行时开关**，不再使用编译期选项，
+切换不需要重新 configure 或重新编译：
 
-```bash
-cmake -S . -B build -DIS_INFANTRY_2=ON
-cmake --build build -j2
-ctest --test-dir build --output-on-failure
-```
+- `tcs::RobotController` 构造参数 `imu_mount_flip`（默认 `false` = 标准安装）
+- `tcs::RobotCommunication` / `tcs::ImuCommunication` 构造参数 `imu_mount_flip`
+- C API：`tcs_robot_comm_create_ex(int imu_mount_flip)`（`tcs_robot_comm_create()` 等价于传 0）
+- `test_control --imu-flip`；Python `TcsRobotCommunication(imu_mount_flip=True)`
 
-`IS_INFANTRY_2` 默认关闭；恢复原安装方式时配置为 `OFF` 并重新编译。
-该选项也可在父工程配置时传入。`ImuCommunication` 在报文通过 CRC 校验后统一转换数据，
-`control_demo`、`pitch_calibration`、`test_control` 和 `RobotController` 均使用转换后的数据。
-角速度和加速度的 X、Z 分量反向，Y 分量保持原值；ZXY 姿态右乘 `Ry(π)`，
-`euler_yaw`、`euler_pitch` 保持原值，`euler_roll` 增加 π 并归一化到 `(-π, π]`。
+启用后 `ImuCommunication` / `RobotCommunication` 在报文通过 CRC 校验后统一转换数据，
+`control_demo`、`test_control` 和 `RobotController` 均使用转换后的数据（pitch 标定程序的
+pitch 不受该补偿影响）。角速度和加速度的 X、Z 分量反向，Y 分量保持原值；ZXY 姿态右乘
+`Ry(π)`，`euler_yaw`、`euler_pitch` 保持原值，`euler_roll` 增加 π 并归一化到 `(-π, π]`。
 报文布局保持原值，输出结构体的 `crc32` 保留接收值，仅用于记录原始报文的校验值。
+该开关默认关闭；作为父工程子模组时通过 `RobotController` 构造参数开启。
 
 产物（`build/`）：
 
@@ -123,6 +123,8 @@ ctest --test-dir build --output-on-failure
 //                   0.01 = 100Hz）
 // mcu_linear_params: MCU 数据线性映射标定参数（默认构造为当前标定值）
 // sequence_mode: 是否选择序列模式（默认 false）
+// imu_mount_flip: IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装，
+//                 运行时开关，无需重新编译）
 tcs::RobotController rc(0.01, 20,
                         0.016541, 0.097297, 0.0321, 0.0,
                         1.0, 40.0, 5.0, 0.01, 0.1, 30,
@@ -131,6 +133,10 @@ tcs::RobotController rc(0.01, 20,
                         tcs::McuDataPreprocessor::LinearParams{});
 // 如需调整平滑绝对值常数 a（默认 1e-6）:
 // tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false, 1e-6);
+// IMU 绕 Y 轴 180° 反装时（参数顺序：..., smooth_eps, feedback_delay_s,
+// velocity_residual_scale, imu_mount_flip）:
+// tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false,
+//                         1e-6, 0.0, 0.0, true);
 ```
 
 构造内部自动完成：建立 MCU/IMU 串口通信与融合滤波器（`tcs::RobotCommunication`）、建立 yaw MPC 封装（`tcs::McuMpcController`，含参考序列 + 求解 + **后台发送线程**，周期 = `mpc_loop_period`，线程已自动启动）。
@@ -190,7 +196,10 @@ st.mpc    // MPC 状态：yaw_target_angle / yaw_target_velocity / yaw_torque / 
 int main() {
     tcs::RobotController rc(0.01, 20, 0.016541, 0.097297, 0.0321, 0.0,
                             1.0, 40.0, 5.0, 0.01, 0.1, 30,
-                            0.01, 0.01, tcs::McuDataPreprocessor::LinearParams{});
+                            0.01, 0.01, tcs::McuDataPreprocessor::LinearParams{},
+                            /*sequence_mode=*/false, /*smooth_eps=*/1e-6,
+                            /*feedback_delay_s=*/0.0, /*velocity_residual_scale=*/0.0,
+                            /*imu_mount_flip=*/false);
     // 等待融合就绪
     while (!rc.getState().fused.valid)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -222,11 +231,11 @@ int main() {
 | **`pitch_calibration`** | pitch 轴标定工具：采集 IMU pitch 与 MCU pitch 对应关系，用于生成 `tcs::McuDataPreprocessor` 的线性标定参数 |
 | **`tcs_test_c_api_smoke`** | C ABI / 命名空间自检（`ctest -R tcs_c_api_smoke`）：协议布局、CRC 数值、C API 句柄与 MPC 求解器、`tcs::RobotController` 全链路，无硬件可跑 |
 
-运行姿态调试程序：`./build/test_control`。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 显示严格反解姿态，`Esc` 退出。右侧显示安装补偿后的 IMU、原始 MCU、标定后的 MCU、融合与严格反解数据，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。
+运行姿态调试程序：`./build/test_control`。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 显示严格反解姿态，`--imu-flip` 在运行时启用 IMU 安装补偿，`Esc` 退出。右侧显示安装补偿后的 IMU、原始 MCU、标定后的 MCU、融合与严格反解数据，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。
 
-模型使用 ZXY 旋转约定，pitch 绕 x 轴，云台朝向为 +Y。`IS_INFANTRY_2=ON` 时，IMU 安装补偿自动应用于融合输入和白色线框。车辆世界位置固定，几何尺寸与关节高度为示意值，集中定义在 `src/test_control.cpp` 开头。程序没有串口发送调用。默认字体路径为 `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`，可以通过 `--font PATH` 指定；`--frames N --screenshot PATH.bmp` 可在运行指定帧数后保存窗口截图并退出。
+模型使用 ZXY 旋转约定，pitch 绕 x 轴，云台朝向为 +Y。传入 `--imu-flip` 时，IMU 安装补偿应用于融合输入和白色线框（界面右下角显示当前安装方式）。车辆世界位置固定，几何尺寸与关节高度为示意值，集中定义在 `src/test_control.cpp` 开头。程序没有串口发送调用。默认字体路径为 `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`，可以通过 `--font PATH` 指定；`--frames N --screenshot PATH.bmp` 可在运行指定帧数后保存窗口截图并退出。
 
-查看模型效果：`./build/test_control --demo`。该模式按照当前安装选项生成模拟 IMU 数据，经过安装补偿与实际融合滤波器后显示，窗口标注 `DEMO`，不打开串口。
+查看模型效果：`./build/test_control --demo`。该模式按照当前运行时安装开关（`--imu-flip`）生成模拟 IMU 数据，经过安装补偿与实际融合滤波器后显示，窗口标注 `DEMO`，不打开串口。
 
 独立构建默认启用姿态窗口；在父工程中构建时传入 `-DTCS_BUILD_POSE_VIEWER=ON`，然后执行 `cmake --build build --target tcs_test_control`。依赖包为 `libsdl2-dev`、`libgl-dev`、`libfreetype6-dev`、`fonts-dejavu-core`。
 
@@ -239,6 +248,11 @@ int main() {
 | **`trajectory_viz.py`** | TrajectoryPlanner 轨迹规划器可视化（位置/速度/加速度/jerk 波形） |
 | **`collect_sysid_data.py`** | 系统辨识数据采集：按目标轨迹驱动云台，100Hz 精确采样力矩/位置/角速度到 `data/sysid_samples/` |
 | **`param_ident.py`** | 系统辨识：PyTorch 可微分仿真 + 梯度优化，拟合 J/τ_c/b/τ_d；终端打印参数，使用 `--output-dir` 保存参数、训练历史和对比图 |
+
+所有实车脚本（`pygame_control_mpc.py`、`pygame_control.py`、`collect_sysid_data.py`）顶部都有
+`IMU_MOUNT_FLIP` 常量：IMU 绕 Y 轴 180° 反装时设为 `True` 即可在运行时启用安装补偿，
+无需重新编译；该值会传给 `TcsRobotCommunication(imu_mount_flip=...)`。
+采集辨识数据前务必与实车安装方式一致（补偿会翻转 `gz` 符号）。
 
 在父工程根目录运行参数辨识：
 
@@ -263,8 +277,8 @@ python3 sub_module/TorqueController/python/scripts/param_ident.py \
 
 ```python
 from torque_controller import TcsRobotCommunication
-r = TcsRobotCommunication()
-r.get_latest_data()          # MCU/IMU 原始数据
+r = TcsRobotCommunication()          # imu_mount_flip=True 时启用 Y 180° 反装补偿
+r.get_latest_data()          # MCU/IMU 数据（IMU 已按安装方式补偿）
 r.get_fused_data()           # 融合滤波器输出（yaw_pos/yaw_rate/chassis/imu_yaw）
 r.send_to_mcu(pkt)           # 手动发送 McuSendPacket
 r.create_mpc(**kw)           # yaw MPC 求解器（返回发送值，不发送）

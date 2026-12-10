@@ -98,6 +98,8 @@ constexpr double VELOCITY_RESIDUAL_SCALE = 1.4; // 角速度残差系数，0 关
 constexpr int    MAX_ITER = 30;
 // 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)；很小正数）
 constexpr double SMOOTH_EPS = 1e-6;
+// IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 true（运行时补偿，无需重新编译）
+constexpr bool   IMU_MOUNT_FLIP = false;
 
 // ── 正弦目标 ──
 // target_yaw: ±30° 正弦
@@ -126,6 +128,8 @@ int main() {
     printf("融合反馈恒速外推: %.1f ms\n", FEEDBACK_DELAY_S * 1000.0);
     printf("角速度残差系数: %.3f（代价权重 %.3f）\n",
            VELOCITY_RESIDUAL_SCALE, VELOCITY_RESIDUAL_SCALE * VELOCITY_RESIDUAL_SCALE);
+    printf("IMU 安装补偿: %s\n",
+           IMU_MOUNT_FLIP ? "Y 180 度反装（运行时补偿）" : "标准安装");
     printf("正弦周期 %.1fs: target_yaw ±30°, pitch_target -10°~+20°, 相位差 90°\n", PERIOD_S);
     printf("yaw_world/sine_center 单位为度，chassis_rate/center_chassis_rate 单位为 rad/s；\n"
            "sine_center 为最近 %.1fs 世界系连续 yaw 的时间平均值，目标中心为 0°；\n"
@@ -146,7 +150,8 @@ int main() {
                        /*sequence_mode=*/false,
                        /*smooth_eps=*/SMOOTH_EPS,
                        /*feedback_delay_s=*/FEEDBACK_DELAY_S,
-                       /*velocity_residual_scale=*/VELOCITY_RESIDUAL_SCALE);
+                       /*velocity_residual_scale=*/VELOCITY_RESIDUAL_SCALE,
+                       /*imu_mount_flip=*/IMU_MOUNT_FLIP);
 
     // 等待融合数据就绪
     printf("等待融合数据就绪...\n");

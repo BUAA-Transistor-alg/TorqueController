@@ -19,6 +19,19 @@ Eigen::Matrix3d rotation(const tcs::imu::ReceivePacket& packet) {
             Eigen::AngleAxisd(packet.euler_roll, Eigen::Vector3d::UnitY())).toRotationMatrix();
 }
 
+// 安装补偿只改变运动学/动力学量，报文元数据与 gy/ay/yaw/pitch 必须原样保留。
+void checkMetadataPreserved(const tcs::imu::ReceivePacket& in,
+                            const tcs::imu::ReceivePacket& out) {
+    check(out.frame_header1 == in.frame_header1 &&
+          out.frame_header2 == in.frame_header2 &&
+          out.frame_header3 == in.frame_header3 &&
+          out.data_size == in.data_size &&
+          out.dt_one_tenth_ms == in.dt_one_tenth_ms &&
+          out.crc32 == in.crc32);
+    check(out.gy == in.gy && out.ay == in.ay);
+    check(out.euler_yaw == in.euler_yaw && out.euler_pitch == in.euler_pitch);
+}
+
 } // namespace
 
 int main() {
@@ -36,30 +49,33 @@ int main() {
                 packet.euler_roll = roll;
                 packet.dt_one_tenth_ms = 10;
                 packet.crc32 = 0x12345678;
-                const auto result = tcs::compensateImuMount(packet);
-#if IS_INFANTRY_2
-                check(rotation(result).isApprox(rotation(packet) * mount, 1e-12));
-                check(result.gx == -packet.gx && result.gz == -packet.gz);
-                check(result.ax == -packet.ax && result.az == -packet.az);
-                check(result.euler_roll > -pi && result.euler_roll <= pi);
-                const auto restored = tcs::compensateImuMount(result);
+
+                // 开关关闭（标准安装）：数据必须原样返回。
+                const auto standard = tcs::compensateImuMount(packet, false);
+                check(standard.gx == packet.gx && standard.gz == packet.gz);
+                check(standard.ax == packet.ax && standard.az == packet.az);
+                check(standard.euler_roll == packet.euler_roll);
+                checkMetadataPreserved(packet, standard);
+                check(rotation(standard).isApprox(rotation(packet), 1e-12));
+
+                // 开关打开（IMU 绕 Y 轴旋转 180° 反装）：右乘 Ry(π)。
+                const auto flipped = tcs::compensateImuMount(packet, true);
+                check(rotation(flipped).isApprox(rotation(packet) * mount, 1e-12));
+                check(flipped.gx == -packet.gx && flipped.gz == -packet.gz);
+                check(flipped.ax == -packet.ax && flipped.az == -packet.az);
+                check(flipped.euler_roll > -pi && flipped.euler_roll <= pi);
+                checkMetadataPreserved(packet, flipped);
+
+                // 补偿对合：再补偿一次应还原原始报文。
+                const auto restored = tcs::compensateImuMount(flipped, true);
                 check(rotation(restored).isApprox(rotation(packet), 1e-12));
                 check(restored.gx == packet.gx && restored.gz == packet.gz);
-#else
-                check(result.gx == packet.gx && result.gz == packet.gz);
-                check(result.ax == packet.ax && result.az == packet.az);
-                check(result.euler_roll == packet.euler_roll);
-#endif
-                check(result.gy == packet.gy && result.ay == packet.ay);
-                check(result.euler_yaw == yaw && result.euler_pitch == pitch);
-                check(result.frame_header1 == packet.frame_header1 &&
-                      result.frame_header2 == packet.frame_header2 &&
-                      result.frame_header3 == packet.frame_header3 &&
-                      result.data_size == packet.data_size &&
-                      result.dt_one_tenth_ms == packet.dt_one_tenth_ms &&
-                      result.crc32 == packet.crc32);
+                check(restored.ax == packet.ax && restored.az == packet.az);
+                // roll 等价于模 2π：多圈输入会被归一化，不要求逐位相等。
+                check(std::abs(std::remainder(restored.euler_roll - packet.euler_roll,
+                                              2.0 * pi)) < 1e-12);
             }
         }
     }
-    std::printf("IMU 安装补偿验证通过，启用状态：%d\n", IS_INFANTRY_2);
+    std::printf("IMU 安装补偿验证通过（标准安装 / Y 180° 反装两种运行时开关）\n");
 }

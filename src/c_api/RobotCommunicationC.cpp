@@ -58,6 +58,8 @@ static_assert(sizeof(TcsImuReceivePacket_C) == sizeof(tcs::imu::ReceivePacket), 
 // 内部实现：持有 RobotCommunication 实例
 // ============================================================================
 struct TcsRobotCommHandle {
+    explicit TcsRobotCommHandle(bool imu_mount_flip)
+        : impl(tcs::McuDataPreprocessor::LinearParams{}, imu_mount_flip) {}
     tcs::RobotCommunication impl;
 };
 
@@ -83,8 +85,12 @@ static inline void copyToC(const tcs::imu::ReceivePacket& src, TcsImuReceivePack
 
 extern "C" {
 
+TcsRobotCommHandle* tcs_robot_comm_create_ex(int imu_mount_flip) {
+    return new (std::nothrow) TcsRobotCommHandle(imu_mount_flip != 0);
+}
+
 TcsRobotCommHandle* tcs_robot_comm_create(void) {
-    return new (std::nothrow) TcsRobotCommHandle;
+    return tcs_robot_comm_create_ex(0);
 }
 
 void tcs_robot_comm_destroy(TcsRobotCommHandle* handle) {

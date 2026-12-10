@@ -57,11 +57,14 @@ using ImuSerialProtocol = SerialProtocol<
 
 class ImuCommunication : public ImuSerialProtocol {
 public:
+    // imu_mount_flip=true: IMU 绕 Y 轴旋转 180° 反装，回调前统一做安装补偿；
+    // false（默认）: 标准安装，报文原样回调。
     explicit ImuCommunication(std::function<void(const imu::ReceivePacket&)> callback,
-                              bool auto_start = true)
+                              bool auto_start = true,
+                              bool imu_mount_flip = false)
         : ImuSerialProtocol(
-              [callback = std::move(callback)](const imu::ReceivePacket& packet) {
-                  callback(compensateImuMount(packet));
+              [callback = std::move(callback), imu_mount_flip](const imu::ReceivePacket& packet) {
+                  callback(compensateImuMount(packet, imu_mount_flip));
               }, auto_start) {}
 };
 
@@ -85,10 +88,14 @@ public:
 
     // 融合权重使用 YawChassisFusion 构造默认值（imu_weight=1.0）
     // mcu_linear_params：MCU 数据线性映射标定参数（默认使用当前标定值）
-    explicit RobotCommunication(const McuDataPreprocessor::LinearParams& mcu_linear_params = McuDataPreprocessor::LinearParams{})
+    // imu_mount_flip：IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装）；
+    //   true 时在 IMU 接收回调中对数据做安装补偿，融合与对外数据均为补偿后的值。
+    explicit RobotCommunication(const McuDataPreprocessor::LinearParams& mcu_linear_params = McuDataPreprocessor::LinearParams{},
+                                bool imu_mount_flip = false)
         : preprocessor_(mcu_linear_params)
         , mcu_serial_([this](const mcu::ReceivePacket& pkt) { onMcuReceive(pkt); }, false)
         , imu_serial_([this](const imu::ReceivePacket& pkt) { onImuReceive(pkt); }, false)
+        , imu_mount_flip_(imu_mount_flip)
         , fusion_()
     {
         mcu_serial_.startWorker();
@@ -210,7 +217,7 @@ private:
     // 原始报文与安装补偿后的数据使用相同的接收编号和时间。
     void onImuReceive(const imu::ReceivePacket& packet) {
         const auto received_at = std::chrono::steady_clock::now();
-        const auto processed = compensateImuMount(packet);
+        const auto processed = compensateImuMount(packet, imu_mount_flip_);
         {
             std::lock_guard<std::mutex> lock(imu_mutex_);
             if (next_imu_sample_id_ == std::numeric_limits<std::uint64_t>::max())
@@ -245,6 +252,7 @@ private:
     McuDataPreprocessor  preprocessor_;   // MCU 数据线性标定预处理
     McuCommunication mcu_serial_;
     ImuSerialProtocol imu_serial_;
+    bool imu_mount_flip_ = false;         // IMU 反装补偿开关（构造时确定）
 
     std::mutex         imu_mutex_;
     imu::ReceivePacket latest_imu_packet_{};

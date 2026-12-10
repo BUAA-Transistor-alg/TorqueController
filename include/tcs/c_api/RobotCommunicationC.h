@@ -130,7 +130,12 @@ typedef struct TcsRobotCommHandle TcsRobotCommHandle;
 // API 函数
 // ============================================================================
 
-// 创建通信句柄（自动启动 IMU 和 MCU 的串口监听）
+// 创建通信句柄（自动启动 IMU 和 MCU 的串口监听）。
+// imu_mount_flip 非 0：IMU 绕 Y 轴旋转 180° 反装，启用运行时安装补偿；
+// 0：标准安装。该开关为运行时参数，不需要重新编译。
+TcsRobotCommHandle* tcs_robot_comm_create_ex(int imu_mount_flip);
+
+// 等价于 tcs_robot_comm_create_ex(0)（标准安装）。
 TcsRobotCommHandle* tcs_robot_comm_create(void);
 
 // 销毁通信句柄

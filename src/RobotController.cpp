@@ -9,9 +9,10 @@ RobotController::RobotController(double dt_control, int N,
                                  double integral_gain, double mpc_loop_period,
                                  const McuDataPreprocessor::LinearParams& mcu_linear_params,
                                  bool sequence_mode, double smooth_eps,
-                                 double feedback_delay_s, double velocity_residual_scale)
+                                 double feedback_delay_s, double velocity_residual_scale,
+                                 bool imu_mount_flip)
     : sequence_mode_(sequence_mode),
-      comm_(mcu_linear_params),
+      comm_(mcu_linear_params, imu_mount_flip),
       mcu_mpc_(&comm_, dt_control, N,
                J, tau_c, b, tau_d,
                max_torque, max_torque_rate,
