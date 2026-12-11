@@ -90,12 +90,17 @@ private:
 
 PitchCalibrator::PitchCalibrator(float target_min, float target_max, int fit_points,
                                double ramp_seconds, double settle_seconds)
-    : serial_([this](const mcu::ReceivePacket& pkt) { onPacket(pkt); })
-    , imu_serial_([this](const imu::ReceivePacket& pkt) { onImuPacket(pkt); })
+    : serial_([this](const mcu::ReceivePacket& pkt) { onPacket(pkt); }, false)
+    , imu_serial_([this](const imu::ReceivePacket& pkt) { onImuPacket(pkt); }, false)
     , target_min_(target_min), target_max_(target_max), fit_points_(fit_points)
     , ramp_seconds_(std::max(0.0, ramp_seconds))
     , settle_seconds_(std::max(0.0, settle_seconds))
-{}
+{
+    // 所有数据成员（互斥量/接收缓存）构造完成后再启动接收线程，避免回调
+    // 在构造过程中访问尚未构造的成员（pthread_mutex_lock 会因此返回 EINVAL）。
+    serial_.startWorker();
+    imu_serial_.startWorker();
+}
 
 PitchCalibrator::~PitchCalibrator() { serial_.stopWorker(); imu_serial_.stopWorker(); }
 
