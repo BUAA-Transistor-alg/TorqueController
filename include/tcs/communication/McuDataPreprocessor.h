@@ -17,10 +17,10 @@ public:
 
     // ── 线性映射参数（默认值为当前标定值）──
     struct LinearParams {
-        double send_pitch_scale  =  20.523245;   // imu_euler_pitch → pitch_target_angle
-        double send_pitch_offset =   0.475049;
-        double recv_pitch_scale  =   1.122635;   // mcu_pitch_angle → imu_euler_pitch
-        double recv_pitch_offset =  -0.170755;
+        double send_pitch_scale  =  -1.010298;   // imu_euler_pitch → pitch_target_angle
+        double send_pitch_offset =  -0.4632725;
+        double recv_pitch_scale  =  -0.9989615;   // mcu_pitch_angle → imu_euler_pitch
+        double recv_pitch_offset =  -0.4693375;
     };
 
     // ── pitch 输出限幅参数 ──
