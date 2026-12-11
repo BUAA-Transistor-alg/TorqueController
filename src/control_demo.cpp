@@ -91,13 +91,13 @@ constexpr double B_FRIC = 0.021332;
 constexpr double TAU_D  = 0.0;
 constexpr double MAX_TORQUE      = 1.0;
 constexpr double MAX_TORQUE_RATE = 40.0;
-constexpr double Q = 5.0;
+constexpr double Q = 1.0;
 constexpr double R = 0.01;
 constexpr double Rd = 0.1;
-constexpr double VELOCITY_RESIDUAL_SCALE = 1.4; // 角速度残差系数，0 关闭
+constexpr double VELOCITY_RESIDUAL_SCALE = 0.0; // 角速度残差系数，0 关闭
 constexpr int    MAX_ITER = 30;
 // 位置跟踪误差平滑绝对值常数 a（代价 = Q*sqrt(err²+a)；很小正数）
-constexpr double SMOOTH_EPS = 1e-6;
+constexpr double SMOOTH_EPS = 10.0;
 // IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 true（运行时补偿，无需重新编译）
 constexpr bool   IMU_MOUNT_FLIP = false;
 // pitch 输出限幅：processSend 线性映射后再限位；默认关闭，启用时限制在 [min, max]
