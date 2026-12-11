@@ -140,6 +140,23 @@ int main() {
         tcs_robot_comm_stop(flip_comm);
         tcs_robot_comm_destroy(flip_comm);
 
+        TcsRobotCommConfig_C config{};
+        config.imu_mount_flip = 0;
+        config.pitch_limit_enabled = 1;
+        config.pitch_limit_min = -1.1;
+        config.pitch_limit_max = 0.0;
+        config.yaw_scale = 2.0 * M_PI / 8192.0;
+        config.yaw_unwrap_enabled = 1;
+        TcsRobotCommHandle* config_comm = tcs_robot_comm_create_with_config(&config);
+        check(config_comm != nullptr, "tcs_robot_comm_create_with_config() 返回非 NULL");
+        tcs_robot_comm_stop(config_comm);
+        tcs_robot_comm_destroy(config_comm);
+
+        TcsRobotCommHandle* null_config_comm = tcs_robot_comm_create_with_config(nullptr);
+        check(null_config_comm != nullptr, "tcs_robot_comm_create_with_config(NULL) 使用默认配置");
+        tcs_robot_comm_stop(null_config_comm);
+        tcs_robot_comm_destroy(null_config_comm);
+
         TcsRobotLatestData_C latest = tcs_robot_comm_get_latest_data(comm);
         TcsRobotFusedData_C fused = tcs_robot_comm_get_fused_data(comm);
         TcsRobotStrictPose_C strict = tcs_robot_comm_get_strict_pose(comm);

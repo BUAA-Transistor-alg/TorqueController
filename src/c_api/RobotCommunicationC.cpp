@@ -58,10 +58,24 @@ static_assert(sizeof(TcsImuReceivePacket_C) == sizeof(tcs::imu::ReceivePacket), 
 // 内部实现：持有 RobotCommunication 实例
 // ============================================================================
 struct TcsRobotCommHandle {
-    explicit TcsRobotCommHandle(bool imu_mount_flip)
-        : impl(tcs::McuDataPreprocessor::LinearParams{}, imu_mount_flip) {}
+    TcsRobotCommHandle(const tcs::McuDataPreprocessor::LinearParams& linear,
+                       bool imu_mount_flip,
+                       const tcs::McuDataPreprocessor::PitchLimitParams& pitch_limit)
+        : impl(linear, imu_mount_flip, pitch_limit) {}
     tcs::RobotCommunication impl;
 };
+
+// 所有创建入口共用：构造失败（如限幅范围非法）时返回 nullptr。
+static TcsRobotCommHandle* createRobotCommHandle(
+    const tcs::McuDataPreprocessor::LinearParams& linear,
+    bool imu_mount_flip,
+    const tcs::McuDataPreprocessor::PitchLimitParams& pitch_limit) {
+    try {
+        return new (std::nothrow) TcsRobotCommHandle(linear, imu_mount_flip, pitch_limit);
+    } catch (...) {
+        return nullptr;
+    }
+}
 
 // ============================================================================
 // 辅助转换函数
@@ -85,12 +99,32 @@ static inline void copyToC(const tcs::imu::ReceivePacket& src, TcsImuReceivePack
 
 extern "C" {
 
-TcsRobotCommHandle* tcs_robot_comm_create_ex(int imu_mount_flip) {
-    return new (std::nothrow) TcsRobotCommHandle(imu_mount_flip != 0);
+TcsRobotCommHandle* tcs_robot_comm_create(void) {
+    return createRobotCommHandle(tcs::McuDataPreprocessor::LinearParams{},
+                                 false,
+                                 tcs::McuDataPreprocessor::PitchLimitParams{});
 }
 
-TcsRobotCommHandle* tcs_robot_comm_create(void) {
-    return tcs_robot_comm_create_ex(0);
+TcsRobotCommHandle* tcs_robot_comm_create_ex(int imu_mount_flip) {
+    return createRobotCommHandle(tcs::McuDataPreprocessor::LinearParams{},
+                                 imu_mount_flip != 0,
+                                 tcs::McuDataPreprocessor::PitchLimitParams{});
+}
+
+TcsRobotCommHandle* tcs_robot_comm_create_with_config(const TcsRobotCommConfig_C* config) {
+    tcs::McuDataPreprocessor::LinearParams linear;
+    tcs::McuDataPreprocessor::PitchLimitParams pitch_limit;
+    bool imu_mount_flip = false;
+
+    if (config) {
+        imu_mount_flip = config->imu_mount_flip != 0;
+        pitch_limit.enabled = config->pitch_limit_enabled != 0;
+        pitch_limit.min = config->pitch_limit_min;
+        pitch_limit.max = config->pitch_limit_max;
+        linear.yaw_scale = config->yaw_scale;
+        linear.yaw_unwrap_enabled = config->yaw_unwrap_enabled != 0;
+    }
+    return createRobotCommHandle(linear, imu_mount_flip, pitch_limit);
 }
 
 void tcs_robot_comm_destroy(TcsRobotCommHandle* handle) {

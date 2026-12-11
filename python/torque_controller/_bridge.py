@@ -13,6 +13,7 @@
 """
 
 import ctypes
+import math
 import os
 from ctypes import Structure, c_uint8, c_float, c_double, c_uint32, c_bool, c_int
 
@@ -184,8 +185,22 @@ class TcsMpcStepResult(Structure):
         ("omega",  c_double),   # 第一步预测速度 (rad/s)
     ]
 
+class TcsRobotCommConfig(Structure):
+    """tcs_robot_comm_create_with_config 的 C 配置结构"""
+    _fields_ = [
+        ("imu_mount_flip",       c_int),
+        ("pitch_limit_enabled",  c_int),
+        ("pitch_limit_min",      c_double),
+        ("pitch_limit_max",      c_double),
+        ("yaw_scale",            c_double),
+        ("yaw_unwrap_enabled",   c_int),
+    ]
+
+
 # ── 函数签名 ──
 _lib.tcs_robot_comm_create.restype             = ctypes.c_void_p
+_lib.tcs_robot_comm_create_with_config.argtypes = [ctypes.POINTER(TcsRobotCommConfig)]
+_lib.tcs_robot_comm_create_with_config.restype  = ctypes.c_void_p
 _lib.tcs_robot_comm_create_ex.argtypes         = [ctypes.c_int]
 _lib.tcs_robot_comm_create_ex.restype          = ctypes.c_void_p
 _lib.tcs_robot_comm_destroy.argtypes           = [ctypes.c_void_p]
@@ -380,11 +395,30 @@ class TcsMPCController:
 class TcsRobotCommunication:
     """RobotCommunication（C++ 侧 tcs::RobotCommunication）的 Python 接口"""
 
-    def __init__(self, imu_mount_flip: bool = False):
-        """imu_mount_flip=True：IMU 绕 Y 轴旋转 180° 反装，启用运行时安装补偿"""
-        self._handle = _lib.tcs_robot_comm_create_ex(1 if imu_mount_flip else 0)
+    def __init__(self, imu_mount_flip: bool = False,
+                 pitch_limit_enabled: bool = False,
+                 pitch_limit_min: float = -1.1,
+                 pitch_limit_max: float = 0.0,
+                 yaw_scale: float = 2.0 * math.pi / 8192.0,
+                 yaw_unwrap_enabled: bool = False):
+        """MCU 数据预处理配置。
+
+        imu_mount_flip: IMU 绕 Y 轴 180° 反装补偿
+        pitch_limit_enabled/min/max: processSend 线性映射后的 pitch 输出限幅
+        yaw_scale: MCU yaw_angle 编码器值 → rad
+        yaw_unwrap_enabled: 单圈 yaw_angle → 多圈解卷绕
+        """
+        config = TcsRobotCommConfig(
+            imu_mount_flip=1 if imu_mount_flip else 0,
+            pitch_limit_enabled=1 if pitch_limit_enabled else 0,
+            pitch_limit_min=float(pitch_limit_min),
+            pitch_limit_max=float(pitch_limit_max),
+            yaw_scale=float(yaw_scale),
+            yaw_unwrap_enabled=1 if yaw_unwrap_enabled else 0,
+        )
+        self._handle = _lib.tcs_robot_comm_create_with_config(ctypes.byref(config))
         if not self._handle:
-            raise RuntimeError("tcs_robot_comm_create_ex() returned NULL")
+            raise RuntimeError("tcs_robot_comm_create_with_config() returned NULL")
 
     def get_latest_data(self) -> TcsRobotLatestData:
         return _lib.tcs_robot_comm_get_latest_data(self._handle)

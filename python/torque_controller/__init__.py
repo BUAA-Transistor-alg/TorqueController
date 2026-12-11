@@ -33,6 +33,7 @@ C API 头文件: ``include/tcs/c_api/RobotCommunicationC.h``（纯 C ABI，符�
 
 from torque_controller._bridge import (
     TcsRobotCommunication,
+    TcsRobotCommConfig,
     TcsMPCController,
     TcsYawMpcController,
     TcsMcuMpcController,

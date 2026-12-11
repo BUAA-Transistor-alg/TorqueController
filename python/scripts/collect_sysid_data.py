@@ -24,9 +24,22 @@ SAMPLE_LEN     = 300
 SEED = 42
 np.random.seed(SEED)
 
+# ============================================================================
+# 实车通信 / MCU 数据预处理配置（按实车修改）
+# ============================================================================
 # IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 True（运行时补偿；影响 gz 符号，
 # 采集辨识数据前必须与实车一致）
 IMU_MOUNT_FLIP = False
+
+# pitch 输出限幅：processSend 线性映射后限制在 [min, max]
+PITCH_LIMIT_ENABLED = True
+PITCH_LIMIT_MIN = -1.1
+PITCH_LIMIT_MAX = 0.0
+
+# MCU yaw_angle 编码器值 → rad（8192 线编码器）
+YAW_SCALE = 2.0 * math.pi / 8192.0
+# 电控发单圈值、需要上位机解卷绕为多圈时设为 True
+YAW_UNWRAP_ENABLED = True
 
 # 轨迹规划器参数 (与 trajectory_viz 一致)
 MAX_VEL   = 30.0       # rad/s
@@ -155,7 +168,13 @@ def main():
     all_targets = load_all_targets()
 
     print("Connecting to robot...")
-    robot = TcsRobotCommunication(imu_mount_flip=IMU_MOUNT_FLIP)
+    robot = TcsRobotCommunication(
+        imu_mount_flip=IMU_MOUNT_FLIP,
+        pitch_limit_enabled=PITCH_LIMIT_ENABLED,
+        pitch_limit_min=PITCH_LIMIT_MIN,
+        pitch_limit_max=PITCH_LIMIT_MAX,
+        yaw_scale=YAW_SCALE,
+        yaw_unwrap_enabled=YAW_UNWRAP_ENABLED)
     print("Waiting for data...")
     while True:
         data = robot.get_latest_data()

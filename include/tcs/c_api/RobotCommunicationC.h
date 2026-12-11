@@ -126,9 +126,24 @@ typedef struct {
 // ── 不透明句柄 ──
 typedef struct TcsRobotCommHandle TcsRobotCommHandle;
 
+// 通信句柄完整配置；数值与 C++ 侧默认值一致，便于 Python/外部 C 程序
+// 在不重新编译的情况下配置 MCU 数据预处理。
+typedef struct {
+    int    imu_mount_flip;        // 非 0：IMU 绕 Y 轴 180° 反装补偿
+    int    pitch_limit_enabled;   // 非 0：启用 pitch_target_angle 输出限幅
+    double pitch_limit_min;       // 限幅下限（pitch_limit_enabled 非 0 时生效）
+    double pitch_limit_max;       // 限幅上限
+    double yaw_scale;             // MCU yaw_angle 编码器值 → rad
+    int    yaw_unwrap_enabled;    // 非 0：把单圈 yaw_angle 解卷绕为多圈
+} TcsRobotCommConfig_C;
+
 // ============================================================================
 // API 函数
 // ============================================================================
+
+// 使用完整配置创建通信句柄（自动启动 IMU 和 MCU 的串口监听）。
+// config 为 NULL 时等价于 tcs_robot_comm_create()。
+TcsRobotCommHandle* tcs_robot_comm_create_with_config(const TcsRobotCommConfig_C* config);
 
 // 创建通信句柄（自动启动 IMU 和 MCU 的串口监听）。
 // imu_mount_flip 非 0：IMU 绕 Y 轴旋转 180° 反装，启用运行时安装补偿；

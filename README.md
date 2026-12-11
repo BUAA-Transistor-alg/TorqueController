@@ -302,6 +302,10 @@ python3 sub_module/TorqueController/python/scripts/param_ident.py \
 ```python
 from torque_controller import TcsRobotCommunication
 r = TcsRobotCommunication()          # imu_mount_flip=True 时启用 Y 180° 反装补偿
+# 其余可选参数直接对应 McuDataPreprocessor 配置：
+# TcsRobotCommunication(imu_mount_flip=False,
+#     pitch_limit_enabled=True, pitch_limit_min=-1.1, pitch_limit_max=0.0,
+#     yaw_scale=2.0*math.pi/8192.0, yaw_unwrap_enabled=True)
 r.get_latest_data()          # MCU/IMU 数据（IMU 已按安装方式补偿）
 r.get_fused_data()           # 融合滤波器输出（yaw_pos/yaw_rate/chassis/imu_yaw）
 r.send_to_mcu(pkt)           # 手动发送 McuSendPacket
