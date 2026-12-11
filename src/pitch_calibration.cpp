@@ -5,6 +5,7 @@
 //   Fit2: imu_euler_pitch → pitch_target_angle
 //
 // 目标位置之间使用线性位置斜坡切换（默认 1 s），到达目标后保持 1 s 停稳再采样，
+// 采样后的 0.5 s 间隔同样以 100 Hz 重复发送当前目标（不再静默）；
 // 避免阶跃指令造成的机械冲击和未稳测量；斜坡/停稳时间可在 main() 中修改。
 //
 // 使用 0.1 和 0.9 分位值而非直接使用 min/max 的原因：
@@ -31,6 +32,8 @@ namespace {
 
 // 指令下发周期：100 Hz，与正常控制周期一致。
 constexpr double command_period_s = 0.01;
+// 采样后的等待时间，期间同样以 100 Hz 重复发送当前目标。
+constexpr double post_sample_wait_s = 0.5;
 
 void signalHandler(int) { 
     std::cout << "\n用户中断。\n";
@@ -79,7 +82,7 @@ private:
     void onImuPacket(const imu::ReceivePacket& pkt);
     void sendCommand(float target_angle);
     void rampTo(float target_angle);
-    void holdTarget(float target_angle);
+    void holdTarget(float target_angle, double duration_seconds);
     DataPoint sample(float target_angle);
     float binarySearchTarget(float target_y, float lo, float hi,
                               float sign, int max_iter = 8);
@@ -152,10 +155,10 @@ void PitchCalibrator::rampTo(float target_angle) {
     current_target_ = target_angle;
 }
 
-// 保持目标位置 settle_seconds_ 秒，期满后机构停稳再采样。
-void PitchCalibrator::holdTarget(float target_angle) {
+// 在 duration_seconds 内以 100 Hz 重复发送 target_angle。
+void PitchCalibrator::holdTarget(float target_angle, double duration_seconds) {
     const int steps = std::max(
-        1, static_cast<int>(std::lround(settle_seconds_ / command_period_s)));
+        1, static_cast<int>(std::lround(duration_seconds / command_period_s)));
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < steps; ++i) {
         sendCommand(target_angle);
@@ -167,9 +170,10 @@ void PitchCalibrator::holdTarget(float target_angle) {
 
 DataPoint PitchCalibrator::sample(float target_angle) {
     // 1) 两个目标之间用位置斜坡切换，避免直接阶跃；
-    // 2) 到达目标后保持 1 s（默认）停稳，再读取位置。
+    // 2) 到达目标后保持 1 s（默认）停稳，再读取位置；
+    // 3) 采样后的等待时间也持续以 100 Hz 发送当前目标。
     rampTo(target_angle);
-    holdTarget(target_angle);
+    holdTarget(target_angle, settle_seconds_);
 
     DataPoint dp{};
     dp.target_angle = target_angle;
@@ -185,7 +189,7 @@ DataPoint PitchCalibrator::sample(float target_angle) {
             dp.imu_pitch = static_cast<float>(latest_imu_packet_.euler_pitch);
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    holdTarget(target_angle, post_sample_wait_s);
     return dp;
 }
 
