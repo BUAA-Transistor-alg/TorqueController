@@ -121,7 +121,8 @@ pitch 不受该补偿影响）。角速度和加速度的 X、Z 分量反向，Y
 // integral_gain: yaw 力矩积分补偿比例系数（必须传参）
 // mpc_loop_period: McuMpcController 后台 loop 周期（秒，必须传参，无默认值；
 //                   0.01 = 100Hz）
-// mcu_linear_params: MCU 数据线性映射标定参数（默认构造为当前标定值）
+// mcu_linear_params: MCU 数据线性映射标定参数（默认构造为当前标定值；
+//                   yaw_scale 为 MCU yaw_angle 编码器值 → rad，默认 2π/8192）
 // sequence_mode: 是否选择序列模式（默认 false）
 // imu_mount_flip: IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装，
 //                 运行时开关，无需重新编译）
@@ -146,6 +147,10 @@ tcs::RobotController rc(0.01, 20,
 ```
 
 构造内部自动完成：建立 MCU/IMU 串口通信与融合滤波器（`tcs::RobotCommunication`）、建立 yaw MPC 封装（`tcs::McuMpcController`，含参考序列 + 求解 + **后台发送线程**，周期 = `mpc_loop_period`，线程已自动启动）。
+
+`McuDataPreprocessor::LinearParams::yaw_scale` 控制 `processReceive` 中 MCU
+`yaw_angle` 的缩放（编码器值 → rad），默认 `2π/8192`；若下位机已经直接发送弧度，
+需要显式传 `1.0`（该参数随 `mcu_linear_params` 在 `RobotController` 构造时传入）。
 
 `McuDataPreprocessor::PitchLimitParams` 控制发往 MCU 的 pitch 指令限幅：`processSend`
 先按 `send_pitch_scale/offset` 做线性映射，再在 `enabled=true` 时把 `pitch_target_angle`

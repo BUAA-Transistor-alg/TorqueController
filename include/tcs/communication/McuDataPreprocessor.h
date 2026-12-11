@@ -21,6 +21,7 @@ public:
         double send_pitch_offset =  -0.4632725;
         double recv_pitch_scale  =  -0.9989615;   // mcu_pitch_angle → imu_euler_pitch
         double recv_pitch_offset =  -0.4693375;
+        double yaw_scale         =   2.0f * M_PI / 8192.0f; // mcu yaw_angle 编码器值 → rad
     };
 
     // ── pitch 输出限幅参数 ──

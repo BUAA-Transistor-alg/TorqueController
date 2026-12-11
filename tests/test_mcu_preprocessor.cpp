@@ -86,7 +86,18 @@ int main() {
         check(near(processed.pitch_angle,
                    static_cast<float>(linear.recv_pitch_scale * 0.5f + linear.recv_pitch_offset)),
               "processReceive 仍按接收映射处理");
-        check(processed.yaw_angle == 1.25, "processReceive 不改 yaw_angle");
+        check(std::fabs(processed.yaw_angle - 1.25 * linear.yaw_scale) < 1e-12,
+              "processReceive 按 yaw_scale 转换 yaw_angle");
+
+        tcs::McuDataPreprocessor::LinearParams custom_yaw = linear;
+        custom_yaw.yaw_scale = 0.5;
+        tcs::McuDataPreprocessor custom_preprocessor(custom_yaw);
+        check(std::fabs(custom_preprocessor.processReceive(rx).yaw_angle - 0.625) < 1e-12,
+              "yaw_scale 构造参数生效");
+
+        check(std::fabs(tcs::McuDataPreprocessor::LinearParams{}.yaw_scale -
+                        2.0 * M_PI / 8192.0) < 1e-15,
+              "yaw_scale 默认值为 2π/8192");
     }
 
     std::puts("MCU 预处理 pitch 输出限幅验证通过");
