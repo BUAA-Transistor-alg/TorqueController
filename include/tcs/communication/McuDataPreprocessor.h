@@ -2,6 +2,7 @@
 
 #include "tcs/communication/Protocol.hpp"
 #include <cmath>
+#include <stdexcept>
 
 namespace tcs {
 
@@ -22,14 +23,31 @@ public:
         double recv_pitch_offset =  -0.170755;
     };
 
-    // 构造时传入线性映射参数（默认使用当前标定值）
-    explicit McuDataPreprocessor(const LinearParams& params = defaultParams())
-        : params_(params) {}
+    // ── pitch 输出限幅参数 ──
+    // 作用于 processSend：先做线性映射，再对映射后的 pitch_target_angle 限幅。
+    // enabled=false（默认）不启用；启用时限制在 [min, max]。
+    struct PitchLimitParams {
+        bool   enabled = false;   // 是否启用限幅
+        double min     = -1.1;    // 限幅下限（仅 enabled=true 时生效）
+        double max     =  0.0;    // 限幅上限（仅 enabled=true 时生效）
+    };
 
-    // 当前标定默认值（LinearParams 的默认成员初始化器）
+    // 构造时传入线性映射参数与 pitch 输出限幅参数（均使用默认值可省略）
+    explicit McuDataPreprocessor(const LinearParams& params = defaultParams(),
+                                 const PitchLimitParams& pitch_limit = defaultPitchLimitParams())
+        : params_(params), pitch_limit_(pitch_limit) {
+        if (!std::isfinite(pitch_limit_.min) || !std::isfinite(pitch_limit_.max) ||
+            pitch_limit_.min > pitch_limit_.max) {
+            throw std::invalid_argument("McuDataPreprocessor: invalid pitch limit range");
+        }
+    }
+
+    // 当前标定默认值（LinearParams / PitchLimitParams 的默认成员初始化器）
     static LinearParams defaultParams() { return LinearParams{}; }
+    static PitchLimitParams defaultPitchLimitParams() { return PitchLimitParams{}; }
 
     // ── 发送包预处理 ──
+    // 线性映射 pitch_target_angle；若启用 pitch 限幅，再 clamp 到 [min, max]。
     mcu::SendPacket processSend(const mcu::SendPacket& packet);
 
     // ── 接收包预处理 ──
@@ -37,6 +55,7 @@ public:
 
 private:
     LinearParams params_;
+    PitchLimitParams pitch_limit_;
 };
 
 } // namespace tcs

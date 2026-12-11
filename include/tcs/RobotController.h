@@ -114,6 +114,8 @@ public:
     // imu_mount_flip：IMU 是否绕 Y 轴旋转 180° 反装，默认 false = 标准安装；
     //   true 时对 IMU 数据做安装补偿（gx/gz、ax/az 取反，euler_roll 加 π），
     //   融合/IMU/诊断数据均为补偿后的坐标系。该开关为运行时参数，无需重新编译。
+    // pitch_limit：processSend 线性映射后的 pitch_target_angle 输出限幅参数
+    //   （McuDataPreprocessor::PitchLimitParams；默认不启用，默认范围 -1.1 ~ 0）。
     RobotController(double dt_control, int N,
                     double J, double tau_c, double b, double tau_d,
                     double max_torque, double max_torque_rate,
@@ -125,7 +127,9 @@ public:
                     double smooth_eps = 1e-6,
                     double feedback_delay_s = 0.0,
                     double velocity_residual_scale = 0.0,
-                    bool imu_mount_flip = false);
+                    bool imu_mount_flip = false,
+                    const McuDataPreprocessor::PitchLimitParams& pitch_limit =
+                        McuDataPreprocessor::PitchLimitParams{});
     ~RobotController();
 
     // 统一获取：mcu/imu 原始 + 融合输出 + mpc 状态（含参考/预测序列与积分值）

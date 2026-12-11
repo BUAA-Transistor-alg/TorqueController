@@ -100,6 +100,10 @@ constexpr int    MAX_ITER = 30;
 constexpr double SMOOTH_EPS = 1e-6;
 // IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 true（运行时补偿，无需重新编译）
 constexpr bool   IMU_MOUNT_FLIP = false;
+// pitch 输出限幅：processSend 线性映射后再限位；默认关闭，启用时限制在 [min, max]
+constexpr bool   PITCH_LIMIT_ENABLED = false;
+constexpr double PITCH_LIMIT_MIN = -1.1;
+constexpr double PITCH_LIMIT_MAX =  0.0;
 
 // ── 正弦目标 ──
 // target_yaw: ±30° 正弦
@@ -130,6 +134,9 @@ int main() {
            VELOCITY_RESIDUAL_SCALE, VELOCITY_RESIDUAL_SCALE * VELOCITY_RESIDUAL_SCALE);
     printf("IMU 安装补偿: %s\n",
            IMU_MOUNT_FLIP ? "Y 180 度反装（运行时补偿）" : "标准安装");
+    printf("Pitch 输出限幅: %s [%.3f, %.3f]\n",
+           PITCH_LIMIT_ENABLED ? "启用" : "关闭",
+           PITCH_LIMIT_MIN, PITCH_LIMIT_MAX);
     printf("正弦周期 %.1fs: target_yaw ±30°, pitch_target -10°~+20°, 相位差 90°\n", PERIOD_S);
     printf("yaw_world/sine_center 单位为度，chassis_rate/center_chassis_rate 单位为 rad/s；\n"
            "sine_center 为最近 %.1fs 世界系连续 yaw 的时间平均值，目标中心为 0°；\n"
@@ -151,7 +158,9 @@ int main() {
                        /*smooth_eps=*/SMOOTH_EPS,
                        /*feedback_delay_s=*/FEEDBACK_DELAY_S,
                        /*velocity_residual_scale=*/VELOCITY_RESIDUAL_SCALE,
-                       /*imu_mount_flip=*/IMU_MOUNT_FLIP);
+                       /*imu_mount_flip=*/IMU_MOUNT_FLIP,
+                       /*pitch_limit=*/McuDataPreprocessor::PitchLimitParams{
+                           PITCH_LIMIT_ENABLED, PITCH_LIMIT_MIN, PITCH_LIMIT_MAX});
 
     // 等待融合数据就绪
     printf("等待融合数据就绪...\n");

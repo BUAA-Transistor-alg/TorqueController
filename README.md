@@ -125,6 +125,8 @@ pitch 不受该补偿影响）。角速度和加速度的 X、Z 分量反向，Y
 // sequence_mode: 是否选择序列模式（默认 false）
 // imu_mount_flip: IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装，
 //                 运行时开关，无需重新编译）
+// pitch_limit: processSend 线性映射后的 pitch_target_angle 输出限幅参数
+//              （McuDataPreprocessor::PitchLimitParams；默认不启用，默认 -1.1 ~ 0）
 tcs::RobotController rc(0.01, 20,
                         0.016541, 0.097297, 0.0321, 0.0,
                         1.0, 40.0, 5.0, 0.01, 0.1, 30,
@@ -134,12 +136,22 @@ tcs::RobotController rc(0.01, 20,
 // 如需调整平滑绝对值常数 a（默认 1e-6）:
 // tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false, 1e-6);
 // IMU 绕 Y 轴 180° 反装时（参数顺序：..., smooth_eps, feedback_delay_s,
-// velocity_residual_scale, imu_mount_flip）:
+// velocity_residual_scale, imu_mount_flip, pitch_limit）:
 // tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false,
 //                         1e-6, 0.0, 0.0, true);
+// 启用 pitch 输出限幅（默认不启用；示例限制到 [-1.1, 0]）:
+// tcs::RobotController rc(..., tcs::McuDataPreprocessor::LinearParams{}, false,
+//                         1e-6, 0.0, 0.0, false,
+//                         tcs::McuDataPreprocessor::PitchLimitParams{true, -1.1, 0.0});
 ```
 
 构造内部自动完成：建立 MCU/IMU 串口通信与融合滤波器（`tcs::RobotCommunication`）、建立 yaw MPC 封装（`tcs::McuMpcController`，含参考序列 + 求解 + **后台发送线程**，周期 = `mpc_loop_period`，线程已自动启动）。
+
+`McuDataPreprocessor::PitchLimitParams` 控制发往 MCU 的 pitch 指令限幅：`processSend`
+先按 `send_pitch_scale/offset` 做线性映射，再在 `enabled=true` 时把 `pitch_target_angle`
+clamp 到 `[min, max]`。默认 `enabled=false`、`min=-1.1`、`max=0`；范围非法
+（非有限值或 `min > max`）时构造抛 `std::invalid_argument`。C API/Python 路径目前使用
+默认值（不启用）。
 
 ### 3.2 设置目标（直通 `tcs::McuMpcController::set`）
 

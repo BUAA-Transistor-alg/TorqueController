@@ -90,9 +90,12 @@ public:
     // mcu_linear_params：MCU 数据线性映射标定参数（默认使用当前标定值）
     // imu_mount_flip：IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装）；
     //   true 时在 IMU 接收回调中对数据做安装补偿，融合与对外数据均为补偿后的值。
+    // pitch_limit：processSend 线性映射后的 pitch_target_angle 输出限幅参数
+    //   （默认不启用；默认范围 -1.1 ~ 0）。
     explicit RobotCommunication(const McuDataPreprocessor::LinearParams& mcu_linear_params = McuDataPreprocessor::LinearParams{},
-                                bool imu_mount_flip = false)
-        : preprocessor_(mcu_linear_params)
+                                bool imu_mount_flip = false,
+                                const McuDataPreprocessor::PitchLimitParams& pitch_limit = McuDataPreprocessor::PitchLimitParams{})
+        : preprocessor_(mcu_linear_params, pitch_limit)
         , mcu_serial_([this](const mcu::ReceivePacket& pkt) { onMcuReceive(pkt); }, false)
         , imu_serial_([this](const imu::ReceivePacket& pkt) { onImuReceive(pkt); }, false)
         , imu_mount_flip_(imu_mount_flip)
