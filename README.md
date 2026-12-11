@@ -122,7 +122,8 @@ pitch 不受该补偿影响）。角速度和加速度的 X、Z 分量反向，Y
 // mpc_loop_period: McuMpcController 后台 loop 周期（秒，必须传参，无默认值；
 //                   0.01 = 100Hz）
 // mcu_linear_params: MCU 数据线性映射标定参数（默认构造为当前标定值；
-//                   yaw_scale 为 MCU yaw_angle 编码器值 → rad，默认 2π/8192）
+//                   yaw_scale 为 MCU yaw_angle 编码器值 → rad，默认 2π/8192；
+//                   yaw_unwrap_enabled=true 时把单圈 yaw_angle 解卷绕为多圈）
 // sequence_mode: 是否选择序列模式（默认 false）
 // imu_mount_flip: IMU 是否绕 Y 轴旋转 180° 反装（默认 false = 标准安装，
 //                 运行时开关，无需重新编译）
@@ -151,6 +152,12 @@ tcs::RobotController rc(0.01, 20,
 `McuDataPreprocessor::LinearParams::yaw_scale` 控制 `processReceive` 中 MCU
 `yaw_angle` 的缩放（编码器值 → rad），默认 `2π/8192`；若下位机已经直接发送弧度，
 需要显式传 `1.0`（该参数随 `mcu_linear_params` 在 `RobotController` 构造时传入）。
+
+`LinearParams::yaw_unwrap_enabled` 默认 `false`（单圈值直通）。设为 `true` 时，
+`processReceive` 会把单圈 `yaw_angle` 解卷绕成连续多圈值：内部只维护整数圈数和
+上一帧原始值，输出 = 当前原始值 + 圈数 × 2π，不做逐帧浮点累加，因此 wrap 回单圈后
+与电控原始值一致、不会随运行时间漂移。要求相邻两帧角度变化小于 π，否则无法唯一判断
+转向；串口重连后可调用 `resetYawUnwrap()` 清除状态。
 
 `McuDataPreprocessor::PitchLimitParams` 控制发往 MCU 的 pitch 指令限幅：`processSend`
 先按 `send_pitch_scale/offset` 做线性映射，再在 `enabled=true` 时把 `pitch_target_angle`

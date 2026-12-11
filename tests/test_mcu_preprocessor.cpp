@@ -1,5 +1,6 @@
 #include "tcs/communication/McuDataPreprocessor.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -100,5 +101,48 @@ int main() {
               "yaw_scale 默认值为 2π/8192");
     }
 
-    std::puts("MCU 预处理 pitch 输出限幅验证通过");
+    // yaw 解卷绕：默认关闭；开启后跨 2π 仍连续，wrap 回来后与单圈原始值一致。
+    {
+        tcs::McuDataPreprocessor::LinearParams unwrap = linear;
+        unwrap.yaw_scale = 1.0;   // 输入直接是单圈 rad
+        check(!unwrap.yaw_unwrap_enabled, "默认关闭 yaw 解卷绕");
+
+        unwrap.yaw_unwrap_enabled = true;
+        tcs::McuDataPreprocessor preprocessor(unwrap);
+
+        constexpr double two_pi = 2.0 * M_PI;
+        double max_expected_error = 0.0;
+        double max_wrap_error = 0.0;
+        // 正向旋转约 51 圈，每帧 0.1 rad，模拟 [0, 2π) 单圈值反复回绕。
+        for (int i = 0; i < 3200; ++i) {
+            const double single_turn = std::fmod(i * 0.1, two_pi);
+            tcs::mcu::ReceivePacket pkt{};
+            pkt.yaw_angle = single_turn;
+            const double unwrapped = preprocessor.processReceive(pkt).yaw_angle;
+            max_expected_error = std::max(max_expected_error,
+                                          std::fabs(unwrapped - i * 0.1));
+            max_wrap_error = std::max(
+                max_wrap_error,
+                std::fabs(std::remainder(unwrapped, two_pi) -
+                          std::remainder(single_turn, two_pi)));
+        }
+        check(max_expected_error < 1e-9, "解卷绕后多圈值连续");
+        check(max_wrap_error < 1e-12, "解卷绕值 wrap 回来无累计误差");
+
+        // 反向旋转：圈数应递减。
+        tcs::McuDataPreprocessor reverse(unwrap);
+        double max_reverse_error = 0.0;
+        for (int i = 0; i < 100; ++i) {
+            double single_turn = std::fmod(-i * 0.1, two_pi);
+            if (single_turn < 0.0) single_turn += two_pi;
+            tcs::mcu::ReceivePacket pkt{};
+            pkt.yaw_angle = single_turn;
+            const double unwrapped = reverse.processReceive(pkt).yaw_angle;
+            max_reverse_error = std::max(max_reverse_error,
+                                         std::fabs(unwrapped - (-i * 0.1)));
+        }
+        check(max_reverse_error < 1e-9, "反向旋转解卷绕正确");
+    }
+
+    std::puts("MCU 预处理验证通过（pitch 限幅 / yaw_scale / yaw 解卷绕）");
 }
