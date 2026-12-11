@@ -228,7 +228,7 @@ int main() {
 | **`control_demo`** | 使用 `tcs::RobotController` 的正弦控制演示：3s 周期正弦控制 `target_yaw`（±30°）与 `pitch_target_angle`（−10°~+20°），两者相位差 90°。Ctrl+C 退出 |
 | **`tcs_test_serial`** | 串口通信自检：打印 MCU 回传的 yaw/pitch/温度/底盘 IMU 等字段，验证通信链路 |
 | **`test_control`** | 只接收 IMU/MCU 数据，显示融合姿态；圆锥台表示底盘，长方体表示云台，白色线框表示安装补偿后的 IMU 朝向 |
-| **`pitch_calibration`** | pitch 轴标定工具：采集 IMU pitch 与 MCU pitch 对应关系，用于生成 `tcs::McuDataPreprocessor` 的线性标定参数 |
+| **`pitch_calibration`** | pitch 轴标定工具：目标位置间按 1 s 线性斜坡切换、到达后停稳 1 s 再采样；采集 IMU pitch 与 MCU pitch 对应关系，用于生成 `tcs::McuDataPreprocessor` 的线性标定参数 |
 | **`tcs_test_c_api_smoke`** | C ABI / 命名空间自检（`ctest -R tcs_c_api_smoke`）：协议布局、CRC 数值、C API 句柄与 MPC 求解器、`tcs::RobotController` 全链路，无硬件可跑 |
 
 运行姿态调试程序：`./build/test_control`。鼠标左键拖动旋转视角，滚轮缩放，`R` 重置视角，`F` 显示融合姿态，`S` 显示严格反解姿态，`--imu-flip` 在运行时启用 IMU 安装补偿，`Esc` 退出。右侧显示安装补偿后的 IMU、原始 MCU、标定后的 MCU、融合与严格反解数据，以及接收计数和数据年龄；超过 0.5 秒未更新时显示 `STALE`。

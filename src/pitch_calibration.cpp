@@ -4,6 +4,9 @@
 //   Fit1: mcu_pitch_angle → imu_euler_pitch
 //   Fit2: imu_euler_pitch → pitch_target_angle
 //
+// 目标位置之间使用线性位置斜坡切换（默认 1 s），到达目标后保持 1 s 停稳再采样，
+// 避免阶跃指令造成的机械冲击和未稳测量；斜坡/停稳时间可在 main() 中修改。
+//
 // 使用 0.1 和 0.9 分位值而非直接使用 min/max 的原因：
 // 物理系统在行程端点附近通常存在非线性（如机械限位、电机力矩饱和、
 // 传感器边缘效应等），端点处的测量值噪声也更大。取 0.1~0.9 分位范围
@@ -17,6 +20,7 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <csignal>
@@ -24,6 +28,9 @@
 namespace tcs {
 
 namespace {
+
+// 指令下发周期：100 Hz，与正常控制周期一致。
+constexpr double command_period_s = 0.01;
 
 void signalHandler(int) { 
     std::cout << "\n用户中断。\n";
@@ -44,7 +51,10 @@ struct LinearFit {
 
 class PitchCalibrator {
 public:
-    PitchCalibrator(float target_min, float target_max, int fit_points = 20);
+    // ramp_seconds: 两个目标位置之间的线性斜坡时间（默认 1 s）
+    // settle_seconds: 到达目标后保持并等待停稳的时间（默认 1 s），之后才采样
+    PitchCalibrator(float target_min, float target_max, int fit_points = 20,
+                    double ramp_seconds = 1.0, double settle_seconds = 1.0);
     ~PitchCalibrator();
     void run();
 
@@ -61,9 +71,15 @@ private:
 
     float target_min_, target_max_;
     int   fit_points_;
+    double ramp_seconds_, settle_seconds_;
+    float  current_target_ = 0.0f;   // 上一次下发的目标位置
+    bool   has_target_ = false;      // 是否已有上一目标（首次移动不做斜坡）
 
     void onPacket(const mcu::ReceivePacket& pkt);
     void onImuPacket(const imu::ReceivePacket& pkt);
+    void sendCommand(float target_angle);
+    void rampTo(float target_angle);
+    void holdTarget(float target_angle);
     DataPoint sample(float target_angle);
     float binarySearchTarget(float target_y, float lo, float hi,
                               float sign, int max_iter = 8);
@@ -72,10 +88,13 @@ private:
     static float lerp(float a, float b, float t) { return a + t * (b - a); }
 };
 
-PitchCalibrator::PitchCalibrator(float target_min, float target_max, int fit_points)
+PitchCalibrator::PitchCalibrator(float target_min, float target_max, int fit_points,
+                               double ramp_seconds, double settle_seconds)
     : serial_([this](const mcu::ReceivePacket& pkt) { onPacket(pkt); })
     , imu_serial_([this](const imu::ReceivePacket& pkt) { onImuPacket(pkt); })
     , target_min_(target_min), target_max_(target_max), fit_points_(fit_points)
+    , ramp_seconds_(std::max(0.0, ramp_seconds))
+    , settle_seconds_(std::max(0.0, settle_seconds))
 {}
 
 PitchCalibrator::~PitchCalibrator() { serial_.stopWorker(); imu_serial_.stopWorker(); }
@@ -92,7 +111,7 @@ void PitchCalibrator::onImuPacket(const imu::ReceivePacket& pkt) {
     has_imu_data_ = true;
 }
 
-DataPoint PitchCalibrator::sample(float target_angle) {
+void PitchCalibrator::sendCommand(float target_angle) {
     mcu::SendPacket pkt;
     pkt.auto_aim_enable    = 1;
     pkt.fire               = 0;
@@ -102,7 +121,50 @@ DataPoint PitchCalibrator::sample(float target_angle) {
     pkt.yaw_target_velocity = 0.0f;
     pkt.yaw_torque         = 0.0f;
     serial_.sendData(pkt);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+}
+
+// 从 current_target_ 线性插值到 target_angle，按 command_period_s 连续下发；
+// 首次调用没有上一目标，直接下发目标值。
+void PitchCalibrator::rampTo(float target_angle) {
+    if (!has_target_) {
+        current_target_ = target_angle;
+        has_target_ = true;
+        sendCommand(target_angle);
+        return;
+    }
+
+    const float start = current_target_;
+    const int steps = std::max(
+        1, static_cast<int>(std::lround(ramp_seconds_ / command_period_s)));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 1; i <= steps; ++i) {
+        const float alpha = static_cast<float>(i) / static_cast<float>(steps);
+        sendCommand(start + (target_angle - start) * alpha);
+        const auto due = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(i * command_period_s));
+        std::this_thread::sleep_until(due);
+    }
+    current_target_ = target_angle;
+}
+
+// 保持目标位置 settle_seconds_ 秒，期满后机构停稳再采样。
+void PitchCalibrator::holdTarget(float target_angle) {
+    const int steps = std::max(
+        1, static_cast<int>(std::lround(settle_seconds_ / command_period_s)));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < steps; ++i) {
+        sendCommand(target_angle);
+        const auto due = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>((i + 1) * command_period_s));
+        std::this_thread::sleep_until(due);
+    }
+}
+
+DataPoint PitchCalibrator::sample(float target_angle) {
+    // 1) 两个目标之间用位置斜坡切换，避免直接阶跃；
+    // 2) 到达目标后保持 1 s（默认）停稳，再读取位置。
+    rampTo(target_angle);
+    holdTarget(target_angle);
 
     DataPoint dp{};
     dp.target_angle = target_angle;
@@ -328,16 +390,21 @@ int main() {
     signal(SIGTERM, signalHandler);
 
     // ─── 硬编码参数（按需修改） ───
-    constexpr float target_min =  -10.0f;
-    constexpr float target_max =  30.0f;
+    // pitch_target_angle 指令范围（默认 -1.1 ~ 0）
+    constexpr float target_min = -1.1f;
+    constexpr float target_max =  0.0f;
     constexpr int   n_pts      =  20;
+    constexpr double ramp_seconds   = 1.0;   // 目标间位置斜坡时间
+    constexpr double settle_seconds = 1.0;   // 到达目标后停稳等待时间
 
     std::cout << "Pitch 轴标定程序\n";
     std::cout << "target_angle 范围: [" << target_min << ", " << target_max << "]\n";
     std::cout << "拟合采样点数: " << n_pts << "\n";
+    std::cout << "目标间位置斜坡: " << ramp_seconds << " s\n";
+    std::cout << "到达目标后停稳等待: " << settle_seconds << " s\n";
     std::cout << "按 Ctrl+C 可随时中断\n";
 
-    PitchCalibrator calib(target_min, target_max, n_pts);
+    PitchCalibrator calib(target_min, target_max, n_pts, ramp_seconds, settle_seconds);
     calib.run();
 
     return 0;
