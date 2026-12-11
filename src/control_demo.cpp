@@ -83,11 +83,11 @@ private:
 
 // ── 参数（与 pygame_control_mpc.py 一致）──
 constexpr double DT_CTRL = 0.01;              // 控制周期 (100 Hz)
-constexpr double FEEDBACK_DELAY_S = 0.010;    // 融合反馈滞后估计（秒），0 关闭外推
+constexpr double FEEDBACK_DELAY_S = 0.0;    // 融合反馈滞后估计（秒），0 关闭外推
 constexpr int    MPC_PRED_N = 20;             // int(DELAY_TIME / DT_CTRL)，DELAY_TIME=0.2s
-constexpr double J      = 0.016541;
-constexpr double TAU_C  = 0.097297;
-constexpr double B_FRIC = 0.032100;
+constexpr double J      = 0.012732;
+constexpr double TAU_C  = 0.014570;
+constexpr double B_FRIC = 0.021332;
 constexpr double TAU_D  = 0.0;
 constexpr double MAX_TORQUE      = 1.0;
 constexpr double MAX_TORQUE_RATE = 40.0;
@@ -101,7 +101,7 @@ constexpr double SMOOTH_EPS = 1e-6;
 // IMU 安装方式：绕 Y 轴旋转 180° 反装时设为 true（运行时补偿，无需重新编译）
 constexpr bool   IMU_MOUNT_FLIP = false;
 // pitch 输出限幅：processSend 线性映射后再限位；默认关闭，启用时限制在 [min, max]
-constexpr bool   PITCH_LIMIT_ENABLED = false;
+constexpr bool   PITCH_LIMIT_ENABLED = true;
 constexpr double PITCH_LIMIT_MIN = -1.1;
 constexpr double PITCH_LIMIT_MAX =  0.0;
 
