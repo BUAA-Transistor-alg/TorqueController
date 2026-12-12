@@ -99,7 +99,7 @@ void MPCController::propagate(Filter& filter, Time end, bool integral_enable) co
         if (h <= 0) throw std::runtime_error("双惯量积分时间步长无效");
         std::array<double, 4> motion;
         for (int i = 0; i < 4; ++i) motion[i] = filter.x[i];
-        const auto next = p_.integrate(motion, commandAt(filter.time), integral_enable ? filter.x[6] : 0, h,
+        const auto next = p_.integrate(motion, commandAt(filter.time), integral_enable ? filter.x[5] : 0, h,
                                       filter.chassis_acceleration);
         Matrix f = Matrix::Zero();
         const double sm = std::tanh(100*motion[1]), sh = std::tanh(100*motion[3]);
@@ -110,20 +110,20 @@ void MPCController::propagate(Filter& filter, Time end, bool integral_enable) co
         f(3, 0) = p_.stiffness/p_.head_inertia; f(3, 2) = -f(3, 0);
         f(3, 1) = p_.damping/p_.head_inertia;
         f(3, 3) = -(p_.damping+p_.head_viscous+100*p_.head_coulomb*(1-sh*sh))/p_.head_inertia;
-        if (integral_enable) f(1, 6) = 1/p_.motor_inertia;
+        if (integral_enable) f(1, 5) = 1/p_.motor_inertia;
         const Matrix a = f*h, a2 = a*a;
         const Matrix transition = Matrix::Identity()+a+a2/2+a2*a/6+a2*a2/24;
         Matrix noise = Matrix::Zero();
         noise(1, 1) = 100; noise(3, 3) = 100;
-        noise(4, 4) = 2.5e-7; noise(5, 5) = 1e-8;
-        noise(6, 6) = integral_enable ? integral_gain_*integral_gain_ : 0;
+        noise(4, 4) = 1e-8;
+        noise(5, 5) = integral_enable ? integral_gain_*integral_gain_ : 0;
         filter.covariance = transition*filter.covariance*transition.transpose()+noise*h;
         filter.covariance = (filter.covariance+filter.covariance.transpose()).eval()/2;
         for (int i = 0; i < 4; ++i) filter.x[i] = next[i];
         if (!integral_enable) {
-            filter.x[6] = 0;
-            filter.covariance.row(6).setZero();
-            filter.covariance.col(6).setZero();
+            filter.x[5] = 0;
+            filter.covariance.row(5).setZero();
+            filter.covariance.col(5).setZero();
         }
         filter.time = finish;
     }
@@ -132,7 +132,7 @@ void MPCController::propagate(Filter& filter, Time end, bool integral_enable) co
 }
 
 void MPCController::correct(Filter& filter, const Measurement& observation) const {
-    if (observation.motor) {
+    if (observation.angle) {
         const double elapsed = seconds(observation.time, filter.chassis_time);
         if (elapsed > 0) {
             const double alpha = -std::expm1(-2*M_PI*5*elapsed);
@@ -143,12 +143,12 @@ void MPCController::correct(Filter& filter, const Measurement& observation) cons
         filter.chassis_rate = observation.chassis_rate;
     }
     for (int channel = 0; channel < 2; ++channel) {
+        if (!observation.angle && channel == 0) continue;
         Vector h = Vector::Zero();
-        h[observation.motor ? channel : channel+2] = 1;
-        if (!observation.motor) h[channel+4] = 1;
-        const double sigma = observation.motor ? (channel == 0 ? .0003 : .08) : (channel == 0 ? .002 : .02);
-        double error = (channel == 0 ? observation.angle : observation.rate)-h.dot(filter.x);
-        if (channel == 0 && !observation.motor) error = std::remainder(error, 2*M_PI);
+        h[observation.angle ? channel : 3] = 1;
+        if (!observation.angle) h[4] = 1;
+        const double sigma = observation.angle ? (channel == 0 ? .0003 : .08) : .02;
+        const double error = (channel == 0 ? *observation.angle : observation.rate)-h.dot(filter.x);
         const double variance = (h.transpose()*filter.covariance*h)(0, 0)+sigma*sigma;
         if (!(variance > 0)) throw std::runtime_error("双惯量观测协方差无效");
         const Vector gain = filter.covariance*h/variance;
@@ -156,7 +156,7 @@ void MPCController::correct(Filter& filter, const Measurement& observation) cons
         const Matrix change = Matrix::Identity()-gain*h.transpose();
         filter.covariance = change*filter.covariance*change.transpose()+sigma*sigma*gain*gain.transpose();
     }
-    filter.x[6] = std::clamp(filter.x[6], -max_torque_, max_torque_);
+    filter.x[5] = std::clamp(filter.x[5], -max_torque_, max_torque_);
 }
 
 MPCController::Estimate MPCController::observe(
@@ -168,32 +168,31 @@ MPCController::Estimate MPCController::observe(
         seconds(time, motor.received_at) > p_.observation_timeout ||
         seconds(time, imu.imu_received_at) > p_.observation_timeout)
         throw std::runtime_error("双惯量观测时间超前或报文超时");
-    const double head_angle = imu.mcu_at_imu->yaw_pos +
-        std::remainder(imu.yaw_pos-imu.mcu_at_imu->yaw_pos, 2*M_PI);
-    const double head_rate = imu.gy*std::sin(imu.pitch_angle)+imu.gz*std::cos(imu.pitch_angle) -
+    const double pitch = imu.mcu_at_imu->pitch_angle;
+    const double head_rate = imu.gy*std::sin(pitch)+imu.gz*std::cos(pitch) -
         motor.chassis_imu_omega*std::cos(imu.chassis_pitch)*std::cos(imu.chassis_roll);
-    for (double value : {motor.yaw_pos, motor.yaw_rate, head_angle, head_rate})
+    for (double value : {motor.yaw_pos, motor.yaw_rate, head_rate})
         if (!std::isfinite(value)) throw std::invalid_argument("双惯量观测数值必须有限");
     if (!initialized_) {
         anchor_.time = std::min(motor.received_at, imu.imu_received_at);
-        anchor_.x << motor.yaw_pos-motor.yaw_rate*seconds(motor.received_at, anchor_.time), motor.yaw_rate,
-            head_angle-head_rate*seconds(imu.imu_received_at, anchor_.time), head_rate-p_.initial_gyro_bias,
-            0, p_.initial_gyro_bias, 0;
-        anchor_.covariance.diagonal() << 1e-6, .04, 1e-5, .04, 1e-4, 1e-6, 0;
+        // 启动时以编码器角度建立头部角度基准，后续由模型和速度观测估计传动扭转。
+        const double angle = motor.yaw_pos-motor.yaw_rate*seconds(motor.received_at, anchor_.time);
+        anchor_.x << angle, motor.yaw_rate, angle, head_rate-p_.initial_gyro_bias, p_.initial_gyro_bias, 0;
+        anchor_.covariance.diagonal() << 1e-6, .04, 1e-5, .04, 1e-6, 0;
         anchor_.chassis_time = motor.received_at;
         anchor_.chassis_rate = motor.chassis_imu_omega;
         initialized_ = true;
     }
     // 已处理时间戳保持观测权重，异步新观测按时间排序后从窗口起点重放。
-    const auto append = [&](Time stamp, Time& last, bool is_motor, double angle, double rate) {
+    const auto append = [&](Time stamp, Time& last, std::optional<double> angle, double rate) {
         if (stamp < last) throw std::runtime_error("双惯量观测时间倒退");
         if (stamp == last) return;
         if (stamp < anchor_.time) throw std::runtime_error("双惯量观测超出重放窗口");
-        measurements_.push_back({stamp, is_motor, angle, rate, is_motor ? motor.chassis_imu_omega : 0});
+        measurements_.push_back({stamp, angle, rate, angle ? motor.chassis_imu_omega : 0});
         last = stamp;
     };
-    append(motor.received_at, last_motor_, true, motor.yaw_pos, motor.yaw_rate);
-    append(imu.imu_received_at, last_imu_, false, head_angle, head_rate);
+    append(motor.received_at, last_motor_, motor.yaw_pos, motor.yaw_rate);
+    append(imu.imu_received_at, last_imu_, std::nullopt, head_rate);
     std::stable_sort(measurements_.begin(), measurements_.end(), [](const auto& a, const auto& b) { return a.time < b.time; });
     Filter filter = anchor_;
     std::size_t expired = 0;
@@ -206,8 +205,8 @@ MPCController::Estimate MPCController::observe(
     propagate(filter, time, integral_enable);
     Estimate estimate;
     for (int i = 0; i < 4; ++i) estimate.motion[i] = filter.x[i];
-    estimate.heading_bias = filter.x[4]; estimate.gyro_bias = filter.x[5];
-    estimate.disturbance = integral_enable ? filter.x[6] : 0;
+    estimate.gyro_bias = filter.x[4];
+    estimate.disturbance = integral_enable ? filter.x[5] : 0;
     estimate.time = time;
     estimate.chassis_acceleration = filter.chassis_acceleration;
     return estimate;

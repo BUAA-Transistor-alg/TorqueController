@@ -41,8 +41,8 @@ namespace tcs {
 //   - 缓存原始头部姿态与同时刻 MCU 参考，后续 MCU 更新保持该参考快照。
 //
 // 底盘姿态与关节角联合优化（strictPose，使用 Ceres）：
-//   - 在参考编码器附近求解 yaw/pitch 修正，修正范围为 [-π, π]。
-//   - 根据头部测量与修正关节角构造底盘姿态，严格闭合整条姿态链。
+//   - yaw 关节采用 IMU 时刻的 MCU 编码器参考，pitch 修正范围为 [-π, π]。
+//   - 根据头部测量、编码器 yaw 与修正后的 pitch 构造底盘姿态，闭合姿态链。
 //   - 最小化底盘参考坐标系中的加权旋转修正；局部 x/y/z 的置信尺度
 //     分别为 0.30°、0.30°、0.20°，尺度越小越信任该方向的底盘参考。
 //   - 复制状态快照后释放互斥锁执行求解，求解失败时抛出异常。
@@ -51,13 +51,13 @@ namespace tcs {
 //   - McuPrimaryOutput：yaw_pos/yaw_rate、chassis_yaw/pitch/roll、
 //     world_yaw、同一 MCU 报文的 chassis_imu_omega；yaw 保持多圈连续。
 //   - StrictPose：原始 IMU 姿态、联合优化底盘姿态与关节角、mcu_at_imu、
-//     yaw/pitch_correction、base_correction、rotation_residual。
+//     pitch_correction、base_correction、rotation_residual。
 //     欧拉角 wrap 到 (-π, π]；两类测量到齐后 mcu_at_imu 有效。
-//   - worldYawReference()：参考编码器多圈 yaw + yaw_correction +
-//     优化后的底盘 yaw，与弹道世界目标的表示约定一致。
+//   - worldYawReference()：参考编码器多圈 yaw + 优化后的底盘 yaw，
+//     与弹道世界目标的表示约定一致。
 //   - imuYawUnwrapped()：原始头部 IMU yaw 的连续测量，供诊断接口读取。
 //
-// 双惯量控制端同时使用电机反馈和修正后的头部观测，世界 yaw 目标减去
+// 双惯量控制端使用电机编码器与 gyro 速度观测，世界 yaw 目标减去
 // 优化底盘 yaw 与底盘运动外推后得到头部参考；pitch 目标减去 pitch_correction。
 // ============================================================================
 class YawChassisFusion {
@@ -73,7 +73,7 @@ public:
         double chassis_roll = 0.0;
     };
 
-    // 按底盘置信尺度联合求解底盘与关节角，通过构造保证姿态链闭合。
+    // 固定 MCU yaw，按底盘置信尺度联合求解底盘与 pitch，通过构造闭合姿态链。
     // 所有欧拉角 wrap 到 (-π, π]，原始头部 IMU 姿态保持完整。
     struct StrictPose {
         bool imu_valid = false;
@@ -88,7 +88,6 @@ public:
         double chassis_pitch = 0.0;
         double chassis_roll = 0.0;
         std::optional<McuPoseAtImu> mcu_at_imu;
-        double yaw_correction = 0.0;   // 相对参考编码器 yaw 的修正量，rad
         double pitch_correction = 0.0; // 相对参考编码器 pitch 的修正量，rad
         // 相对 MCU 底盘参考的右乘旋转向量，表达在参考底盘坐标系，rad。
         std::array<double, 3> base_correction{};

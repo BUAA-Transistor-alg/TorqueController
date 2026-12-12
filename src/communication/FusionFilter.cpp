@@ -29,8 +29,8 @@ struct JointPoseResidual {
 
     template <typename T>
     bool operator()(const T* correction, T* residual) const {
-        const T half_yaw = (T(yaw) + correction[0]) / T(2);
-        const T half_pitch = (T(pitch) + correction[1]) / T(2);
+        const T half_yaw = T(yaw) / T(2);
+        const T half_pitch = (T(pitch) + correction[0]) / T(2);
         const T cy = cos(half_yaw), sy = sin(half_yaw);
         const T cp = cos(half_pitch), sp = sin(half_pitch);
         // Rz(yaw) Rx(pitch) 的逆四元数，Ceres 使用 wxyz 顺序。
@@ -142,7 +142,7 @@ YawChassisFusion::StrictPose YawChassisFusion::strictPose() const {
 
 double YawChassisFusion::StrictPose::worldYawReference() const {
     if (!mcu_at_imu) throw std::logic_error("世界 yaw 参考需要有效 MCU 姿态快照");
-    return mcu_at_imu->yaw_pos + yaw_correction + chassis_yaw;
+    return mcu_at_imu->yaw_pos + chassis_yaw;
 }
 
 YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
@@ -152,16 +152,14 @@ YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
     const double yaw = std::remainder(reference.yaw_pos, 2 * M_PI);
     const double pitch = std::remainder(reference.pitch_angle, 2 * M_PI);
     const JointPoseResidual residual{(base.conjugate() * head).normalized(), yaw, pitch};
-    double correction[2] = {0, 0};
+    double correction[1] = {0};
     ceres::Problem problem;
     problem.AddResidualBlock(
-        new ceres::AutoDiffCostFunction<JointPoseResidual, 3, 2>(new JointPoseResidual(residual)),
+        new ceres::AutoDiffCostFunction<JointPoseResidual, 3, 1>(new JointPoseResidual(residual)),
         nullptr, correction);
-    // 编码器附近求解等效关节角，最小化加权底盘修正。
-    for (int axis = 0; axis < 2; ++axis) {
-        problem.SetParameterLowerBound(correction, axis, -M_PI);
-        problem.SetParameterUpperBound(correction, axis, M_PI);
-    }
+    // yaw 关节采用 MCU 编码器，求解 pitch 修正并最小化加权底盘旋转。
+    problem.SetParameterLowerBound(correction, 0, -M_PI);
+    problem.SetParameterUpperBound(correction, 0, M_PI);
     ceres::Solver::Options options;
     options.max_num_iterations = 30;
     options.linear_solver_type = ceres::DENSE_QR;
@@ -174,9 +172,8 @@ YawChassisFusion::StrictPose YawChassisFusion::solveJointPose(
     if (!summary.IsSolutionUsable())
         throw std::runtime_error("Ceres 关节姿态求解失败: " + summary.BriefReport());
     StrictPose result = pose;
-    result.yaw_correction = std::remainder(correction[0], 2 * M_PI);
-    result.pitch_correction = std::remainder(correction[1], 2 * M_PI);
-    result.yaw_pos = std::remainder(yaw + result.yaw_correction, 2 * M_PI);
+    result.pitch_correction = std::remainder(correction[0], 2 * M_PI);
+    result.yaw_pos = yaw;
     result.pitch_angle = std::remainder(pitch + result.pitch_correction, 2 * M_PI);
     const auto chain = rotation(result.yaw_pos, result.pitch_angle, 0);
     const Eigen::Quaterniond adjusted_base_quaternion = (head * chain.conjugate()).normalized();

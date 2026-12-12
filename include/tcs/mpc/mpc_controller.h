@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <optional>
 #include <vector>
 
 namespace tcs {
@@ -15,8 +16,8 @@ namespace tcs {
 // ============================================================================
 // MPCController — 双惯量状态估计与带输入延迟的 MPC
 //
-// 观测：MCU 编码器提供电机角度/速度；联合姿态与 gyro 提供头部角度/速度。
-// 估计：四维机械状态、头部航向偏差、gyro 偏置和附加扰动力矩；按各自接收时间
+// 观测：MCU 编码器提供电机角度/速度；gyro 按 MCU pitch 投影得到头部速度。
+// 估计：四维机械状态、gyro 偏置和附加扰动力矩；按各自接收时间
 //       更新观测，保留短时观测窗口处理 MCU 与 IMU 的异步到达。
 // 预测：依据成功提交的历史力矩处理输入延迟，RK4 子步满足摩擦与弹性模态尺度。
 // 求解：跟踪头部位置和速度，同时惩罚力矩、力矩变化、传动扭转与相对速度。
@@ -48,7 +49,6 @@ public:
     using Time = std::chrono::steady_clock::time_point;
     struct Estimate {
         std::array<double, 4> motion{};
-        double heading_bias = 0;
         double gyro_bias = 0;
         double disturbance = 0;
         double chassis_acceleration = 0;
@@ -112,9 +112,9 @@ private:
             return value;
         }
     };
-    // 电机角度/速度、头部角度/速度、航向偏差、gyro 偏置、附加扰动力矩。
-    using Vector = Eigen::Matrix<double, 7, 1>;
-    using Matrix = Eigen::Matrix<double, 7, 7>;
+    // 电机角度/速度、头部角度/速度、gyro 偏置、附加扰动力矩。
+    using Vector = Eigen::Matrix<double, 6, 1>;
+    using Matrix = Eigen::Matrix<double, 6, 6>;
     struct Filter {
         Time time{};
         Vector x = Vector::Zero();
@@ -122,7 +122,8 @@ private:
         Time chassis_time{};
         double chassis_rate = 0, chassis_acceleration = 0;
     };
-    struct Measurement { Time time; bool motor; double angle; double rate; double chassis_rate; };
+    // 编码器观测包含角度；gyro 观测仅包含速度。
+    struct Measurement { Time time; std::optional<double> angle; double rate; double chassis_rate; };
     struct Command { Time time; double torque; };
     struct Segment { double dt; int index; double torque; bool endpoint; };
 

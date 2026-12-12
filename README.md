@@ -167,7 +167,7 @@ auto st = rc.getState();
 st.mcu    // MCU 原始数据（经预处理）：yaw_angle 多圈、yaw_omega、pitch_angle、chassis_imu_*、温度等
 st.imu    // IMU 原始数据：gx/gy/gz、ax/ay/az、euler_yaw/pitch/roll、dt_one_tenth_ms
 st.fused  // MCU 实时输出：yaw_pos/yaw_rate、chassis_yaw/pitch/roll、world_yaw、chassis_imu_omega
-st.strict // 联合姿态、mcu_at_imu、yaw/pitch_correction、base_correction、rotation_residual
+st.strict // 联合姿态、mcu_at_imu、pitch_correction、base_correction、rotation_residual
 st.mpc    // MPC 状态：yaw_target_angle / yaw_target_velocity / yaw_torque / delayed_target
           //   + integral      （所估计附加扰动力矩的相反数）
           //   + loop_fps      （McuMpcController 后台 loop 真实帧率，滑动平均，帧/秒）

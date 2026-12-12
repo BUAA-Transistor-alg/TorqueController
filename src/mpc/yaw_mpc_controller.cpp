@@ -66,8 +66,7 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
     std::vector<double> world_reference(target_buf_.begin(), target_buf_.end());
     while (world_reference.size() < static_cast<std::size_t>(N_)) world_reference.push_back(world_reference.back());
     auto reference = jointReference(world_reference,
-        pose, chassis_rate, state.motion[2]+state.heading_bias, dt_, state.chassis_acceleration);
-    for (auto& value : reference) value -= state.heading_bias;
+        pose, chassis_rate, state.motion[2], dt_, state.chassis_acceleration);
     const auto prediction = actuation_enabled_ ? mpc_.step(state, reference) : mpc_.zeroCommand(state);
     result.valid = true;
     result.yaw_torque = prediction.torque;
