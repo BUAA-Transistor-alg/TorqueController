@@ -12,7 +12,7 @@ namespace tcs {
 // YawMpcController — 实车 yaw 轴双惯量 MPC 封装（参考序列 + 求解，不发送）
 //
 // 每步读取 MCU 电机观测及 gyro，估计两侧机械状态、gyro 偏置和附加扰动力矩。
-// 世界目标减去外推到底盘当前时刻及预测时刻的底盘航向，转换为头部关节参考；
+// 世界目标减去由底盘 IMU 与低频航向修正得到的底盘参考，并外推到预测时刻；
 // 单目标模式维护 N 个历史目标，序列模式直接使用未来目标序列。
 // integral_enable 开启附加慢速扰动力矩估计；该扰动参与模型预测。
 // 返回头部预测序列和电机侧发送目标；发送成功的力矩与时间由上层回传。
@@ -46,9 +46,10 @@ public:
         mpc_.commandSent(torque, time);
     }
 
-    // 底盘按角速度和角加速度外推，结果选择靠近当前头部角度的连续等效圈数。
+    // MCU 底盘参考从 IMU 时刻外推到控制时刻及预测时刻，关节角保持连续等效圈数。
     static std::vector<double> jointReference(const std::vector<double>& world_reference,
-        const YawChassisFusion::StrictPose& pose, double chassis_rate,
+        const YawChassisFusion::McuPoseAtImu& chassis_reference,
+        std::chrono::steady_clock::time_point control_time, double chassis_rate,
         double measured_yaw, double dt, double chassis_acceleration = 0.0);
 
 private:

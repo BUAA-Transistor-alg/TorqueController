@@ -58,7 +58,7 @@ namespace tcs {
 //   - imuYawUnwrapped()：原始头部 IMU yaw 的连续测量，供诊断接口读取。
 //
 // 双惯量控制端使用电机编码器与 gyro 速度观测，世界 yaw 目标减去
-// 优化底盘 yaw 与底盘运动外推后得到头部参考；pitch 目标减去 pitch_correction。
+// mcu_at_imu 的低频修正底盘航向及运动外推后得到头部参考；pitch 目标减去 pitch_correction。
 // ============================================================================
 class YawChassisFusion {
 public:

@@ -28,18 +28,23 @@ YawMpcController::Result YawMpcController::step(const std::vector<double>& targe
 }
 
 std::vector<double> YawMpcController::jointReference(
-    const std::vector<double>& world_reference, const YawChassisFusion::StrictPose& pose,
+    const std::vector<double>& world_reference, const YawChassisFusion::McuPoseAtImu& chassis_reference,
+    std::chrono::steady_clock::time_point control_time,
     double chassis_rate, double measured_yaw, double dt, double chassis_acceleration) {
-    if (!pose.mcu_at_imu || !std::isfinite(chassis_rate) || !std::isfinite(measured_yaw) ||
-        !std::isfinite(dt) || dt <= 0 || !std::isfinite(pose.chassis_yaw) || !std::isfinite(chassis_acceleration))
-        throw std::invalid_argument("头部参考转换需要有效姿态、角速度和控制周期");
+    if (control_time < chassis_reference.imu_sampled_at || !std::isfinite(chassis_rate) ||
+        !std::isfinite(measured_yaw) || !std::isfinite(dt) || dt <= 0 ||
+        !std::isfinite(chassis_reference.chassis_yaw) || !std::isfinite(chassis_acceleration))
+        throw std::invalid_argument("头部参考转换需要有效底盘参考、时间、角速度和控制周期");
+    const double age = std::chrono::duration<double>(control_time-chassis_reference.imu_sampled_at).count();
+    const double chassis_yaw = chassis_reference.chassis_yaw +
+        chassis_rate*age-.5*chassis_acceleration*age*age;
     std::vector<double> reference;
     reference.reserve(world_reference.size());
     double previous = measured_yaw;
     for (std::size_t i = 0; i < world_reference.size(); ++i) {
         if (!std::isfinite(world_reference[i])) throw std::invalid_argument("世界参考角必须有限");
         const double time = (i+1)*dt;
-        const double head_target = world_reference[i]-pose.chassis_yaw -
+        const double head_target = world_reference[i]-chassis_yaw -
             time*chassis_rate-.5*chassis_acceleration*time*time;
         previous += std::remainder(head_target-previous, 2*M_PI);
         reference.push_back(previous);
@@ -56,17 +61,14 @@ YawMpcController::Result YawMpcController::solve(bool integral_enable) {
     const auto now = std::chrono::steady_clock::now();
     const auto state = mpc_.observe(motor, imu, now, integral_enable);
 
-    // 将 IMU 时刻的底盘姿态外推到当前求解时刻，再构造未来头部参考。
-    auto pose = imu;
+    // 角速度与机械状态使用同一 MCU 底盘测量，航向采用其低频修正参考。
     const double chassis_rate = motor.chassis_imu_omega + state.chassis_acceleration *
         std::chrono::duration<double>(now-motor.received_at).count();
-    const double age = std::chrono::duration<double>(now-imu.imu_received_at).count();
-    pose.chassis_yaw += chassis_rate*age-.5*state.chassis_acceleration*age*age;
     // 历史目标未填满预测窗口时，延续最近目标补足未来参考。
     std::vector<double> world_reference(target_buf_.begin(), target_buf_.end());
     while (world_reference.size() < static_cast<std::size_t>(N_)) world_reference.push_back(world_reference.back());
     auto reference = jointReference(world_reference,
-        pose, chassis_rate, state.motion[2], dt_, state.chassis_acceleration);
+        *imu.mcu_at_imu, now, chassis_rate, state.motion[2], dt_, state.chassis_acceleration);
     const auto prediction = actuation_enabled_ ? mpc_.step(state, reference) : mpc_.zeroCommand(state);
     result.valid = true;
     result.yaw_torque = prediction.torque;
